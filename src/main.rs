@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{postgres::PgPoolOptions, PgPool};
+use tower_http::cors::CorsLayer;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -473,6 +474,7 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation", get(h_recon))
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/events", get(h_events))
+        .layer(CorsLayer::permissive())
         .with_state(app)
 }
 
