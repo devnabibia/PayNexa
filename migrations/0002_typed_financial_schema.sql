@@ -125,7 +125,7 @@ create table if not exists provider_accounts (
 create table if not exists ledger_transactions (
     id uuid primary key,
     organization_id text not null references organizations(id) on delete cascade,
-    payment_id text references payments(id),
+    payment_id text,
     description text not null,
     created_at timestamptz not null default now(),
     foreign key (payment_id, organization_id) references payments(id, organization_id),
