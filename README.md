@@ -96,3 +96,19 @@ Before any live-money integration:
 - Complete provider, legal, security, and regulatory reviews for each operating market.
 
 The ledger schema is intended for balanced double-entry postings. Application code must validate that total debits equal total credits for each ledger transaction within the same currency before committing it; the database schema alone does not enforce that cross-row invariant.
+
+
+## Dashboard
+
+A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, reconciliation, and API-key display.
+
+```bash
+cd dashboard
+cp .env.example .env
+npm install
+npm run dev
+```
+
+The dashboard defaults to `http://localhost:8080` for the API. Set `VITE_API_URL` to override it. See [the integration quickstart](docs/quickstart.md) and [OpenAPI contract](docs/openapi.yaml).
+
+The dashboard is an early sandbox console. Webhook delivery, production-grade key management, and real payment-provider connections are not yet implemented.
