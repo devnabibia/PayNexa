@@ -51,7 +51,8 @@ create table if not exists payments (
         check (reconciliation_status in ('pending', 'matched', 'partial', 'overpaid', 'unmatched', 'exception')),
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
-    foreign key (invoice_id, organization_id) references invoices(id, organization_id)
+    foreign key (invoice_id, organization_id) references invoices(id, organization_id),
+    unique (id, organization_id)
 );
 create index if not exists payments_org_created_idx
     on payments(organization_id, created_at desc);
@@ -62,7 +63,7 @@ create index if not exists payments_recon_idx
 
 create table if not exists payment_attempts (
     id uuid primary key,
-    payment_id text not null references payments(id) on delete cascade,
+    payment_id text not null,
     organization_id text not null references organizations(id) on delete cascade,
     provider text not null,
     status text not null check (status in ('started', 'succeeded', 'failed', 'unknown')),
@@ -79,12 +80,13 @@ create table if not exists idempotency_keys (
     organization_id text not null references organizations(id) on delete cascade,
     idempotency_key text not null,
     request_hash text not null,
-    payment_id text references payments(id),
+    payment_id text,
     response_status integer,
     response_body jsonb,
     created_at timestamptz not null default now(),
     expires_at timestamptz,
-    primary key (organization_id, idempotency_key)
+    primary key (organization_id, idempotency_key),
+    foreign key (payment_id, organization_id) references payments(id, organization_id)
 );
 
 create table if not exists webhook_events (
@@ -125,17 +127,20 @@ create table if not exists ledger_transactions (
     organization_id text not null references organizations(id) on delete cascade,
     payment_id text references payments(id),
     description text not null,
-    created_at timestamptz not null default now()
+    created_at timestamptz not null default now(),
+    foreign key (payment_id, organization_id) references payments(id, organization_id),
+    unique (id, organization_id)
 );
 create table if not exists ledger_entries (
     id uuid primary key,
-    transaction_id uuid not null references ledger_transactions(id) on delete restrict,
+    transaction_id uuid not null,
     organization_id text not null references organizations(id) on delete cascade,
     account_code text not null,
     direction text not null check (direction in ('debit', 'credit')),
     amount_minor bigint not null check (amount_minor > 0),
     currency char(3) not null,
-    created_at timestamptz not null default now()
+    created_at timestamptz not null default now(),
+    foreign key (transaction_id, organization_id) references ledger_transactions(id, organization_id) on delete restrict
 );
 create index if not exists ledger_entries_org_idx
     on ledger_entries(organization_id, created_at desc);
