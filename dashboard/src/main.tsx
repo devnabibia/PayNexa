@@ -6,7 +6,7 @@ import "./styles.css";
 type Payment = { id: string; amount: number; currency: string; status: string; provider?: string; reference?: string; created_at?: number; reconciliation?: string };
 type Invoice = { id: string; reference: string; amount: number; paid: number; status: string; customer: string };
 type Provider = { id: string; up: boolean };
-const API = import.meta.env.VITE_API_URL || "http://localhost:8080";
+const API = import.meta.env.VITE_API_URL || (import.meta.env.VITE_API_HOST ? `https://${import.meta.env.VITE_API_HOST}` : "http://localhost:8080");
 const money = (n: number) => new Intl.NumberFormat("en-KE", { style: "currency", currency: "KES", maximumFractionDigits: 0 }).format(n / 100);
 function App() {
   const [key, setKey] = useState(localStorage.getItem("paynexa_key") || "");
