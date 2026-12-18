@@ -1,4 +1,4 @@
-//! Nabibia Connect core: multi-tenant payment orchestration + reconciliation.
+//! PayNexa core: multi-tenant payment orchestration and reconciliation.
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -491,7 +491,7 @@ async fn main() {
     let store = match &db { Some(p) => load(p).await.expect("load state"), None => Store::default() };
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
-    println!("Nabibia Connect listening on :{port}");
+    println!("PayNexa API listening on :{port}");
     axum::serve(listener, router(App { store: Arc::new(Mutex::new(store)), db })).await.unwrap();
 }
 
