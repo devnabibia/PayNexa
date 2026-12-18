@@ -1,10 +1,13 @@
 databases:
   - name: nabibia-db
     plan: free
+    region: frankfurt
 services:
   - type: web
     name: nabibia-connect
     runtime: docker
+    plan: free
+    region: frankfurt
     healthCheckPath: /health
     envVars:
       - key: DATABASE_URL
