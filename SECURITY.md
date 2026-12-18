@@ -1,0 +1,24 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Do not disclose security vulnerabilities in public issues. Contact the repository maintainer privately through the contact method on the GitHub profile and include reproduction steps, affected endpoints, and impact. Do not include real customer data or payment credentials.
+
+## Current security status
+
+PayNexa is an early sandbox prototype, not a production payment service. Do not submit real payment credentials, personal financial data, or live customer information.
+
+Known production blockers include:
+
+- Sandbox organisation creation is unauthenticated and has no abuse throttling.
+- API keys are hashed for lookup, but key creation, rotation, revocation, scopes, and last-used tracking are not yet implemented.
+- The active application persistence path uses a generic JSONB record table and process-local state; the typed financial schema is a foundation, not yet the active repository layer.
+- Idempotency is process-local and is not atomic across multiple service instances.
+- Webhook event records are signed, but outbound webhook delivery, retries, endpoint verification, and replay protection are not implemented.
+- Provider adapters are deterministic simulations; no live payment network is contacted.
+- Webhook secrets are currently stored in application state and require managed encryption before production.
+- Production CORS policy, rate limiting, request size limits, structured audit logging, and monitoring require hardening.
+
+## Before production
+
+Require a security review, threat model, tenant-isolation tests, database transaction and concurrency tests, credential encryption and rotation, webhook SSRF defenses and signature verification, provider certification, backup/restore drills, incident response procedures, and legal/regulatory review in every launch market.
