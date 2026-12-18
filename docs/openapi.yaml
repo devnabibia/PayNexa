@@ -1,0 +1,147 @@
+openapi: 3.1.0
+info:
+  title: PayNexa API
+  version: 0.1.0
+  description: |
+    Sandbox payment orchestration and reconciliation API. Provider adapters are
+    simulations and do not move real money. Amounts are integer minor units.
+servers:
+  - url: http://localhost:8080
+    description: Local sandbox
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      security: []
+      summary: Health check
+      responses:
+        '200':
+          description: API is running
+  /v1/organizations:
+    post:
+      security: []
+      summary: Create a sandbox organisation
+      description: Open sandbox onboarding only. Must be protected before production.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1 }
+      responses:
+        '201':
+          description: Organisation and one-time credentials created
+  /v1/providers:
+    get:
+      summary: List provider adapter health
+      responses:
+        '200':
+          description: Provider availability
+  /v1/providers/{id}/health:
+    post:
+      summary: Set sandbox provider health
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, enum: [mpesa, airtel, card] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [up]
+              properties:
+                up: { type: boolean }
+      responses:
+        '200': { description: Provider health updated }
+  /v1/invoices:
+    get:
+      summary: List invoices
+      responses:
+        '200': { description: Invoice list }
+    post:
+      summary: Create invoice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reference, amount]
+              properties:
+                reference: { type: string }
+                amount: { type: integer, minimum: 1, description: Integer minor units }
+                customer: { type: string }
+      responses:
+        '201': { description: Invoice created }
+        '409': { description: Duplicate invoice reference }
+  /v1/payments:
+    get:
+      summary: List payments
+      responses:
+        '200': { description: Payment list }
+    post:
+      summary: Initiate sandbox payment
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema: { type: string, maxLength: 200 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount]
+              properties:
+                amount: { type: integer, minimum: 1 }
+                currency: { type: string, default: KES, enum: [KES] }
+                reference: { type: string }
+                phone: { type: string }
+                routing:
+                  type: object
+                  properties:
+                    prefer: { type: array, items: { type: string, enum: [mpesa, airtel, card] } }
+                    failover: { type: boolean, default: true }
+      responses:
+        '201': { description: Payment attempt result }
+        '400': { description: Validation error }
+  /v1/payments/{id}:
+    get:
+      summary: Retrieve payment
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Payment }
+        '404': { description: Payment not found }
+  /v1/reconciliation:
+    get:
+      summary: Reconciliation summary
+      responses:
+        '200': { description: Reconciliation counts and provider performance }
+  /v1/reconciliation/run:
+    post:
+      summary: Re-run unmatched reconciliation
+      responses:
+        '200': { description: Number of payments rechecked }
+  /v1/events:
+    get:
+      summary: List generated signed event records
+      responses:
+        '200': { description: Event records; outbound delivery is not yet implemented }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: API key
