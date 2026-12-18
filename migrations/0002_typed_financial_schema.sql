@@ -30,7 +30,8 @@ create table if not exists invoices (
         check (status in ('open', 'partially_paid', 'paid', 'overpaid', 'void')),
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
-    unique (organization_id, reference)
+    unique (organization_id, reference),
+    unique (id, organization_id)
 );
 create index if not exists invoices_org_created_idx
     on invoices(organization_id, created_at desc);
@@ -38,7 +39,7 @@ create index if not exists invoices_org_created_idx
 create table if not exists payments (
     id text primary key,
     organization_id text not null references organizations(id) on delete cascade,
-    invoice_id text references invoices(id),
+    invoice_id text,
     amount_minor bigint not null check (amount_minor > 0),
     currency char(3) not null,
     reference text,
@@ -49,7 +50,8 @@ create table if not exists payments (
     reconciliation_status text not null default 'pending'
         check (reconciliation_status in ('pending', 'matched', 'partial', 'overpaid', 'unmatched', 'exception')),
     created_at timestamptz not null default now(),
-    updated_at timestamptz not null default now()
+    updated_at timestamptz not null default now(),
+    foreign key (invoice_id, organization_id) references invoices(id, organization_id)
 );
 create index if not exists payments_org_created_idx
     on payments(organization_id, created_at desc);
@@ -67,7 +69,8 @@ create table if not exists payment_attempts (
     provider_reference text,
     failure_code text,
     failure_message text,
-    created_at timestamptz not null default now()
+    created_at timestamptz not null default now(),
+    foreign key (payment_id, organization_id) references payments(id, organization_id)
 );
 create index if not exists payment_attempts_payment_idx on payment_attempts(payment_id);
 
