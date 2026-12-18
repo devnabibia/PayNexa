@@ -1,0 +1,82 @@
+# PayNexa API quickstart
+
+PayNexa currently exposes a **sandbox prototype API**. The built-in M-Pesa, Airtel Money and card adapters are deterministic simulations; they do not contact payment networks and do not move real money.
+
+## 1. Start the API
+
+From the repository root:
+
+```bash
+cargo run
+```
+
+The API listens on `http://localhost:8080`. Set `DATABASE_URL` to a PostgreSQL connection string to enable the current JSON-record persistence layer. Without it, data is held in memory and is lost on restart.
+
+## 2. Create a sandbox organisation
+
+Organisation creation is currently open and intended only for local sandbox onboarding:
+
+```bash
+curl -X POST http://localhost:8080/v1/organizations \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Example SACCO"}'
+```
+
+The response includes `org_id`, `api_key`, and `webhook_secret`. Save the API key immediately. Do not commit credentials or expose them in frontend production code.
+
+## 3. Make an authenticated request
+
+Use the returned API key as a bearer token:
+
+```bash
+curl http://localhost:8080/v1/providers \
+  -H 'Authorization: Bearer YOUR_API_KEY'
+```
+
+## 4. Create an invoice
+
+Amounts are integer minor units (for KES, cents):
+
+```bash
+curl -X POST http://localhost:8080/v1/invoices \
+  -H 'Authorization: Bearer YOUR_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"reference":"INV-1001","amount":250000,"customer":"Example customer"}'
+```
+
+## 5. Initiate a sandbox payment
+
+Use a unique idempotency key for each logical payment:
+
+```bash
+curl -X POST http://localhost:8080/v1/payments \
+  -H 'Authorization: Bearer YOUR_API_KEY' \
+  -H 'Idempotency-Key: order-1001-payment' \
+  -H 'Content-Type: application/json' \
+  -d '{"amount":250000,"currency":"KES","reference":"INV-1001","phone":"+254700000001","routing":{"prefer":["mpesa"],"failover":true}}'
+```
+
+## 6. Read payments and reconciliation
+
+- `GET /v1/payments` — list tenant payments
+- `GET /v1/payments/{id}` — retrieve one payment
+- `GET /v1/reconciliation` — reconciliation counts and provider performance
+- `POST /v1/reconciliation/run` — re-check previously unmatched payments
+- `GET /v1/events` — read generated event records and signatures
+
+All these endpoints require the bearer API key.
+
+## 7. Run the dashboard
+
+```bash
+cd dashboard
+cp .env.example .env
+npm install
+npm run dev
+```
+
+Set `VITE_API_URL` to the API origin if it is not running on localhost:8080.
+
+## Production limitations
+
+Do not use this prototype to collect real customer funds. Before production, PayNexa still needs durable database-backed domain repositories, atomic cross-instance idempotency, credential rotation and revocation, authenticated organisation onboarding, outbound webhook delivery with retries, provider callback verification, live provider certification, observability, backup/restore testing, independent security review, and legal/regulatory review for each market. Use licensed payment providers and obtain required approvals before processing live transactions.
