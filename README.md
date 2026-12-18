@@ -71,3 +71,28 @@ cargo clippy --all-targets --all-features -- -D warnings
 A Render Blueprint and Dockerfile are included. Configure secrets in the hosting dashboard; never commit `.env` files, provider credentials, API keys, or webhook secrets.
 
 Built by **Nabibia Systems**.
+
+
+## Financial data model
+
+Migration `0002_typed_financial_schema.sql` introduces the next-stage relational model while retaining the legacy `records` table for compatibility with the current prototype. It defines tenant-owned organizations and API keys, invoices, payments, provider attempts, idempotency records, webhook delivery state, provider accounts, an append-only ledger journal, and audit logs.
+
+All monetary values are stored as integer minor units (for example, cents) rather than floating-point numbers. Tenant-owned records carry an organization identifier, and key business references are unique within an organization. Provider credentials are represented as ciphertext bytes; the application must encrypt them with a managed key before live provider credentials are stored.
+
+**Migration status:** this schema is a database foundation, not yet the active persistence path for the HTTP handlers. The current handlers still read and write the legacy JSONB `records` table. Do not treat the typed tables as live until the application repository layer has been migrated and integration-tested.
+
+## Security and production-readiness gates
+
+Before any live-money integration:
+- Replace prototype organization creation with an authenticated onboarding and approval process.
+- Hash API keys at rest, support scoped keys, rotation, revocation, and last-used tracking.
+- Enforce tenant ownership in every query; add PostgreSQL row-level security as defence in depth.
+- Compare request hashes when an idempotency key is reused; reject the same key with a different request.
+- Use database transactions and unique constraints for payment creation, idempotency, invoice updates, and ledger posting.
+- Never mark a payment successful based only on a client request. Confirm provider status using authenticated callbacks or provider-side status queries.
+- Encrypt provider secrets using a managed KMS or equivalent; never log credentials or sensitive payment data.
+- Add webhook destination verification, SSRF protections, bounded retries with backoff, delivery timeouts, and replay protection.
+- Add audit trails, rate limits, request limits, monitoring, backups, restore tests, and incident procedures.
+- Complete provider, legal, security, and regulatory reviews for each operating market.
+
+The ledger schema is intended for balanced double-entry postings. Application code must validate that total debits equal total credits for each ledger transaction within the same currency before committing it; the database schema alone does not enforce that cross-row invariant.
