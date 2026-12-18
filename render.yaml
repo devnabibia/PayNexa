@@ -11,3 +11,19 @@ services:
         fromDatabase:
           name: nabibia-db
           property: connectionString
+
+  - type: web
+    name: paynexa-dashboard
+    runtime: static
+    buildCommand: npm install --prefix dashboard && npm run build --prefix dashboard
+    staticPublishPath: dashboard/dist
+    envVars:
+      - key: VITE_API_HOST
+        fromService:
+          type: web
+          name: nabibia-connect
+          property: host
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
