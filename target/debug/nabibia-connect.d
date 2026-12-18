@@ -1,0 +1,1 @@
+C:\Users\nange\Downloads\nabibia-connect-rust\nabibia-connect\target\debug\nabibia-connect.exe: C:\Users\nange\Downloads\nabibia-connect-rust\nabibia-connect\migrations\0001_init.sql C:\Users\nange\Downloads\nabibia-connect-rust\nabibia-connect\src\main.rs
