@@ -315,7 +315,12 @@ impl App {
             }
             tx.commit().await
         }.await;
-        if let Err(e) = res { eprintln!("persist failed: {e}"); }
+        if let Err(e) = res {
+            // Do not lose writes when PostgreSQL is temporarily unavailable.
+            // Re-queue the changed records so the next request can retry them.
+            eprintln!("persist failed; changes queued for retry: {e}");
+            self.lock().dirty.extend(dirty);
+        }
     }
 }
 
