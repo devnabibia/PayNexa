@@ -113,6 +113,17 @@ struct Payment {
     created_at: u64,
 }
 #[derive(Clone, Serialize, Deserialize)]
+fn unknown_provider_metadata(payment: &Payment) -> (Option<String>, Option<String>, i32) {
+    let provider = payment.provider.clone().or_else(|| {
+        payment.attempts.last().map(|attempt| attempt.provider.clone())
+    });
+    let provider_reference = payment.attempts.iter().rev()
+        .find(|attempt| attempt.ok)
+        .map(|attempt| attempt.message.clone());
+    let attempt_count = i32::try_from(payment.attempts.len()).unwrap_or(i32::MAX);
+    (provider, provider_reference, attempt_count)
+}
+
 struct Invoice {
     id: String,
     #[serde(skip)]
@@ -1283,8 +1294,9 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
             if let Some(key) = &idem {
                 // Provider execution has already been attempted. Keep the reservation
                 // and mark it unknown instead of allowing a retry to charge again.
-                let _ = sqlx::query("update idempotency_keys set state = 'unknown' where organization_id = $1 and idempotency_key = $2 and state = 'processing' and response_body is null")
-                    .bind(&org).bind(key).execute(db).await;
+                let (provider, provider_reference, attempt_count) = unknown_provider_metadata(&payment);
+                let _ = sqlx::query("update idempotency_keys set state = 'unknown', provider = $3, provider_reference = $4, provider_attempt_count = $5 where organization_id = $1 and idempotency_key = $2 and state = 'processing' and response_body is null")
+                    .bind(&org).bind(key).bind(provider).bind(provider_reference).bind(attempt_count).execute(db).await;
             }
             return Err(error);
         }
@@ -1378,6 +1390,9 @@ async fn h_unknown_idempotency(State(a): State<App>, h: HeaderMap) -> Out {
             'payment_reference', payment_reference, \
             'amount_minor', amount_minor, \
             'currency', currency, \
+            'provider', provider, \
+            'provider_reference', provider_reference, \
+            'provider_attempt_count', provider_attempt_count, \
             'created_at', created_at \
          ) from idempotency_keys \
          where organization_id = $1 and state = 'unknown' \
@@ -2471,6 +2486,41 @@ mod tests {
     }
     fn invoice(s: &mut Store, org: &str, r: &str, amt: i64) {
         s.invoices.push(Invoice { id: uid("inv"), org: org.into(), reference: r.into(), customer: String::new(), amount: amt, paid: 0, status: InvStatus::Open });
+    }
+
+    #[test]
+    fn unknown_provider_metadata_keeps_only_safe_attempt_context() {
+        let successful = Payment {
+            id: "pay_test".into(),
+            org: "org_test".into(),
+            amount: 25000,
+            currency: "KES".into(),
+            reference: Some("ORDER-1001".into()),
+            provider: Some("mpesa".into()),
+            status: "succeeded".into(),
+            attempts: vec![
+                Attempt { provider: "airtel".into(), ok: false, message: "provider unavailable".into() },
+                Attempt { provider: "mpesa".into(), ok: true, message: "MPESA-SANDBOX-123".into() },
+            ],
+            reconciliation: Recon::Unmatched,
+            invoice: None,
+            created_at: 1,
+        };
+        let (provider, reference, count) = unknown_provider_metadata(&successful);
+        assert_eq!(provider.as_deref(), Some("mpesa"));
+        assert_eq!(reference.as_deref(), Some("MPESA-SANDBOX-123"));
+        assert_eq!(count, 2);
+
+        let failed = Payment {
+            provider: None,
+            status: "failed".into(),
+            attempts: vec![Attempt { provider: "airtel".into(), ok: false, message: "declined".into() }],
+            ..successful
+        };
+        let (provider, reference, count) = unknown_provider_metadata(&failed);
+        assert_eq!(provider.as_deref(), Some("airtel"));
+        assert_eq!(reference, None);
+        assert_eq!(count, 1);
     }
 
     #[test]

@@ -291,7 +291,7 @@ paths:
   /v1/idempotency/unknown:
     get:
       summary: List uncertain payment outcomes for this organisation
-      description: Returns up to 100 idempotency reservations whose provider outcome is unknown. Requires reconciliation:read. These keys are blocked from automatic retries and must be checked with the provider before manual recovery.
+      description: Returns up to 100 unresolved idempotency reservations with safe investigation metadata: the last attempted provider, a successful provider transaction reference when available, and attempt count. Phone numbers and full request bodies are not exposed. Requires reconciliation:read; provider status must still be confirmed with the provider.
       responses:
         '200':
           description: Tenant-scoped unknown outcomes
