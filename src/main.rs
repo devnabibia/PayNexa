@@ -2919,6 +2919,15 @@ mod tests {
         ).await;
         assert!(matches!(second_manual, Err(ApiErr(StatusCode::CONFLICT, _))));
 
+        let selected_payment_link: String = sqlx::query_scalar(
+            "select payment_id from settlement_items where batch_id=$1 and organization_id=$2 and provider_reference='SET-AMBIGUOUS'"
+        ).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).bind(&org).fetch_one(&db).await.unwrap();
+        let duplicate_link = sqlx::query(
+            "update settlement_items set payment_id=$3, match_status='matched' where id=(select id from settlement_items where batch_id=$1 and organization_id=$2 and provider_reference='SET-FAILED')"
+        ).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).bind(&org).bind(selected_payment_link)
+            .execute(&db).await;
+        assert!(duplicate_link.is_err(), "database must prevent one payment being allocated to two matched lines");
+
         let (_, Json(updated_list)) = h_settlements(State(app.clone()), headers.clone()).await.unwrap();
         assert_eq!(updated_list[0]["matched_count"], 3);
         assert_eq!(updated_list[0]["review_count"], 3);
