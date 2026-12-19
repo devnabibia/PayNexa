@@ -58,6 +58,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 | POST / GET | `/v1/payments` | Create and list payments |
 | GET | `/v1/payments/:id` | Retrieve a payment |
 | GET | `/v1/reconciliation` | View reconciliation summary |
+| GET | `/v1/idempotency/unknown` | List payment outcomes requiring provider-side review |
 | POST | `/v1/reconciliation/run` | Retry eligible unmatched reconciliation |
 | GET | `/v1/events` | List signed events |
 | POST / GET | `/v1/webhooks` | Register and list tenant-scoped webhook endpoints |
