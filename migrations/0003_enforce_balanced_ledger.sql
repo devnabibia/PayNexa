@@ -12,6 +12,8 @@ declare
 begin
     if tg_table_name = 'ledger_transactions' then
         target_transaction := new.id;
+    elsif tg_op = 'UPDATE' and old.transaction_id <> new.transaction_id then
+        raise exception 'ledger entry transaction_id cannot be changed';
     elsif tg_op = 'DELETE' then
         target_transaction := old.transaction_id;
     else
