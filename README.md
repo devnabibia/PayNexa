@@ -96,7 +96,7 @@ Before any live-money integration:
 - Add audit trails, rate limits, request limits, monitoring, backups, restore tests, and incident procedures.
 - Complete provider, legal, security, and regulatory reviews for each operating market.
 
-The ledger schema is intended for balanced double-entry postings. Application code must validate that total debits equal total credits for each ledger transaction within the same currency before committing it; the database schema alone does not enforce that cross-row invariant.
+The ledger schema enforces balanced double-entry postings at transaction commit through deferred PostgreSQL constraint triggers. Every ledger transaction must contain entries, and debit totals must equal credit totals separately for each currency. Ledger entries cannot be moved between journal transactions.
 
 
 ## Dashboard
