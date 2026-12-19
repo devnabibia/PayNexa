@@ -94,6 +94,7 @@ enum InvStatus { Open, PartiallyPaid, Paid, Overpaid }
 #[derive(Clone, Serialize, Deserialize)]
 struct Attempt { provider: String, ok: bool, message: String }
 type ReconciliationRow = (String, String, i64, String, String, i64, i64, String);
+type SettlementPaymentMatch = (String, i64, String, String);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Payment {
@@ -576,7 +577,7 @@ struct NewApiKey {
     scopes: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct SettlementImport {
     provider: String,
     batch_reference: String,
@@ -1771,7 +1772,7 @@ async fn h_settlement_import(
             return Err(bad("each settlement item currency must be a three-letter uppercase ISO code"));
         }
 
-        let matches: Vec<(String, i64, String, String)> = sqlx::query_as(
+        let matches: Vec<SettlementPaymentMatch> = sqlx::query_as(
             "select id, amount_minor, trim(currency), status from payments \
              where organization_id = $1 and provider = $2 and provider_reference = $3 \
              for update"
@@ -2417,6 +2418,125 @@ mod tests {
         assert!(decrypt_secret_with_key(&tampered, &key).is_err());
         assert!(decrypt_secret_with_key(&encrypted, &[7_u8; 32]).is_err());
         assert!(decrypt_secret_with_key(&encrypted[..20], &key).is_err());
+    }
+
+    fn settlement_import_sample(batch_reference: &str) -> SettlementImport {
+        SettlementImport {
+            provider: "mpesa".into(),
+            batch_reference: batch_reference.into(),
+            currency: "KES".into(),
+            settlement_date: Some("2026-12-18".into()),
+            items: vec![
+                SettlementItemInput { provider_reference: "SET-MATCH".into(), gross_amount_minor: 1000, fee_amount_minor: 20, net_amount_minor: 980, currency: None },
+                SettlementItemInput { provider_reference: "SET-MISSING".into(), gross_amount_minor: 400, fee_amount_minor: 0, net_amount_minor: 400, currency: None },
+                SettlementItemInput { provider_reference: "SET-AMOUNT".into(), gross_amount_minor: 1300, fee_amount_minor: 30, net_amount_minor: 1270, currency: None },
+                SettlementItemInput { provider_reference: "SET-CURRENCY".into(), gross_amount_minor: 700, fee_amount_minor: 20, net_amount_minor: 680, currency: Some("USD".into()) },
+                SettlementItemInput { provider_reference: "SET-AMBIGUOUS".into(), gross_amount_minor: 300, fee_amount_minor: 10, net_amount_minor: 290, currency: None },
+                SettlementItemInput { provider_reference: "SET-FAILED".into(), gross_amount_minor: 200, fee_amount_minor: 5, net_amount_minor: 195, currency: None },
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_settlement_import_matches_and_is_tenant_scoped() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let db = PgPoolOptions::new().max_connections(1).connect(&database_url).await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+
+        let org = format!("settlement-test-{}", uuid::Uuid::new_v4());
+        let other_org = format!("settlement-other-{}", uuid::Uuid::new_v4());
+        sqlx::query("insert into organizations (id, name) values ($1, 'Settlement test tenant'), ($2, 'Other settlement tenant')")
+            .bind(&org).bind(&other_org).execute(&db).await.unwrap();
+
+        for (id, reference, amount, status) in [
+            ("settle-pay-1", "SET-MATCH", 1000_i64, "succeeded"),
+            ("settle-pay-2", "SET-AMOUNT", 1200_i64, "succeeded"),
+            ("settle-pay-3", "SET-CURRENCY", 700_i64, "succeeded"),
+            ("settle-pay-4", "SET-AMBIGUOUS", 300_i64, "succeeded"),
+            ("settle-pay-5", "SET-AMBIGUOUS", 300_i64, "succeeded"),
+            ("settle-pay-6", "SET-FAILED", 200_i64, "failed"),
+        ] {
+            sqlx::query("insert into payments (id, organization_id, amount_minor, currency, provider, provider_reference, status, reconciliation_status) values ($1, $2, $3, 'KES', 'mpesa', $4, $5, 'pending')")
+                .bind(format!("{id}-{}", uuid::Uuid::new_v4())).bind(&org).bind(amount).bind(reference).bind(status)
+                .execute(&db).await.unwrap();
+        }
+
+        let token = "nc_test_settlement_import";
+        let other_token = "nc_test_settlement_other";
+        let mut store = Store::default();
+        store.keys.insert(hash(token), org.clone());
+        store.keys.insert(hash(other_token), other_org.clone());
+        store.orgs.insert(org.clone(), Org { name: "Settlement test tenant".into(), secret: "settlement-test-signing-secret".into() });
+        let app = App { store: Arc::new(Mutex::new(store)), db: Some(db.clone()) };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+
+        let (status, Json(body)) = h_settlement_import(
+            State(app.clone()), headers.clone(), Json(settlement_import_sample("BATCH-2026-12-18")),
+        ).await.unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["status"], "needs_review");
+        assert_eq!(body["item_count"], 6);
+        assert_eq!(body["gross_amount_minor"], 3900);
+        assert_eq!(body["fee_amount_minor"], 85);
+        assert_eq!(body["net_amount_minor"], 3815);
+        assert_eq!(body["matched"], 1);
+        assert_eq!(body["missing_payment"], 1);
+        assert_eq!(body["amount_mismatch"], 1);
+        assert_eq!(body["currency_mismatch"], 1);
+        assert_eq!(body["ambiguous_payment"], 1);
+        assert_eq!(body["exception"], 1);
+
+        let batch_id = body["id"].as_str().unwrap().to_string();
+        let item_rows: Vec<(String, i64)> = sqlx::query_as(
+            "select match_status, count(*) from settlement_items where organization_id=$1 and batch_id=$2 group by match_status"
+        ).bind(&org).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).fetch_all(&db).await.unwrap();
+        assert_eq!(item_rows.iter().map(|(_, count)| *count).sum::<i64>(), 6);
+
+        let (detail_status, Json(detail)) = h_settlement_get(
+            State(app.clone()), headers.clone(), Path(batch_id.clone()),
+        ).await.unwrap();
+        assert_eq!(detail_status, StatusCode::OK);
+        assert_eq!(detail["items"].as_array().unwrap().len(), 6);
+
+        let (list_status, Json(list)) = h_settlements(State(app.clone()), headers.clone()).await.unwrap();
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 1);
+
+        let duplicate = h_settlement_import(
+            State(app.clone()), headers.clone(), Json(settlement_import_sample("BATCH-2026-12-18")),
+        ).await;
+        assert!(matches!(duplicate, Err(ApiErr(StatusCode::CONFLICT, _))));
+
+        let mut cross_tenant_headers = HeaderMap::new();
+        cross_tenant_headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {other_token}")).unwrap());
+        let hidden = h_settlement_get(
+            State(app.clone()), cross_tenant_headers, Path(batch_id),
+        ).await;
+        assert!(matches!(hidden, Err(ApiErr(StatusCode::NOT_FOUND, _))));
+
+        let events: i64 = sqlx::query_scalar("select count(*) from webhook_events where organization_id=$1 and event_type='settlement.batch.imported'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(events, 1);
+        let audits: i64 = sqlx::query_scalar("select count(*) from audit_logs where organization_id=$1 and action='settlement.batch.imported'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(audits, 1);
+
+        sqlx::query("delete from organizations where id in ($1, $2)")
+            .bind(&org).bind(&other_org).execute(&db).await.unwrap();
+    }
+
+    #[test]
+    fn settlement_import_validation_rejects_invalid_currency_and_date() {
+        assert!(valid_settlement_currency("KES"));
+        assert!(valid_settlement_currency("USD"));
+        assert!(!valid_settlement_currency("kes"));
+        assert!(!valid_settlement_currency("KESH"));
+        assert!(valid_settlement_date("2026-12-19"));
+        assert!(!valid_settlement_date("19-12-2026"));
+        assert!(!valid_settlement_date("2026-1-19"));
     }
 
     #[test]
