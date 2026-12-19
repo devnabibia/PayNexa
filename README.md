@@ -65,6 +65,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 | GET | `/v1/audit-logs` | View the latest 100 organisation audit events |
 | POST / GET | `/v1/settlements` | Import and list provider settlement batches |
 | GET | `/v1/settlements/:id` | View settlement batch items and matching outcomes |
+| POST | `/v1/settlements/:id/reprocess` | Recheck unresolved items against newly recorded payments |
 | GET | `/v1/providers` | List available sandbox providers |
 | POST | `/v1/providers/:id/health` | Set sandbox provider availability |
 | POST / GET | `/v1/invoices` | Create and list invoices |
@@ -85,7 +86,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 2. Make payment creation and idempotency atomic under concurrent requests.
 3. Complete webhook production hardening: endpoint ownership verification, receiver-side replay protection, operational delivery logs, and a managed worker deployment. Endpoint registration, encrypted secret storage, transactional payment-event fan-out, DNS-pinned SSRF checks, signed delivery, and bounded retries are implemented in code.
 4. Add provider adapter interfaces with explicit sandbox/live modes and secure credential storage.
-5. Extend settlement reconciliation with reprocessing for late-arriving payments, manual exception resolution, and provider-specific file adapters; initial batch import, duplicate protection, line matching, and audit/event fan-out are implemented.
+5. Extend settlement reconciliation with manual exception resolution and provider-specific file adapters; batch import, duplicate protection, line matching, late-payment reprocessing, and audit/event fan-out are implemented.
 6. Extend the developer dashboard with real user authentication, organisation administration, and usage analytics; scoped API keys are already available.
 7. Add regulated-provider integrations only through approved commercial and compliance arrangements.
 
@@ -130,7 +131,7 @@ The ledger schema enforces balanced double-entry postings at transaction commit 
 
 ## Dashboard
 
-A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, invoice reconciliation, API-key creation, scoped permissions, rotation and revocation, webhook management, tenant-scoped audit history, and provider settlement batch import and review.
+A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, invoice reconciliation, API-key creation, scoped permissions, rotation and revocation, webhook management, tenant-scoped audit history, and provider settlement batch import, reprocessing, and line review.
 
 ```bash
 cd dashboard
