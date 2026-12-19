@@ -486,6 +486,10 @@ async fn h_org(State(a): State<App>, h: HeaderMap, Json(b): Json<NewOrg>) -> Out
         sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, 'default')")
             .bind(uuid::Uuid::new_v4()).bind(&id).bind(hash(&key)).bind(&key_prefix).execute(&mut *tx).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create API key".into()))?;
+        sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'signup_invite', 'organization.created', 'organization', $3, $4)")
+            .bind(uuid::Uuid::new_v4()).bind(&id).bind(&id).bind(json!({ "name": name }))
+            .execute(&mut *tx).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not record organisation creation".into()))?;
         tx.commit().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit organisation".into()))?;
     }
     {
@@ -515,6 +519,7 @@ const API_SCOPES: &[&str] = &[
     "reconciliation:read", "reconciliation:write",
     "events:read",
     "webhooks:read", "webhooks:write",
+    "audit_logs:read",
 ];
 
 fn normalise_scopes(requested: &[String]) -> Result<Vec<String>, ApiErr> {
@@ -569,6 +574,9 @@ fn required_scope(method: &Method, path: &str) -> Option<&'static str> {
     }
     if path == "/v1/events" && method == Method::GET {
         return Some("events:read");
+    }
+    if path == "/v1/audit-logs" && method == Method::GET {
+        return Some("audit_logs:read");
     }
     if path.starts_with("/v1/webhooks") {
         if method == Method::GET { return Some("webhooks:read"); }
@@ -778,9 +786,18 @@ async fn h_webhook_create(State(a): State<App>, h: HeaderMap, Json(b): Json<NewW
     let secret = format!("whsec_{}", uuid::Uuid::new_v4().simple());
     let ciphertext = encrypt_webhook_secret(&secret)?;
     let id = uuid::Uuid::new_v4();
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
     sqlx::query("insert into webhook_endpoints (id, organization_id, url, secret_ciphertext, description, event_types) values ($1, $2, $3, $4, $5, $6)")
         .bind(id).bind(&org).bind(&url).bind(ciphertext).bind(b.description.trim()).bind(&b.event_types)
-        .execute(db).await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not save webhook endpoint".into()))?;
+        .execute(&mut *tx).await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not save webhook endpoint".into()))?;
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'webhook.endpoint.created', 'webhook_endpoint', $3, $4)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(id.to_string())
+        .bind(json!({ "description": b.description.trim(), "event_types": &b.event_types }))
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit webhook endpoint creation".into()))?;
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit webhook endpoint".into()))?;
     ok(StatusCode::CREATED, json!({
         "id": id.to_string(), "url": url, "description": b.description.trim(),
         "event_types": b.event_types, "enabled": true, "signing_secret": secret,
@@ -796,20 +813,38 @@ async fn h_webhook_update(
     let org = { let s = a.lock(); auth(&s, &h)? };
     let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook endpoints require PostgreSQL".into()))?;
     let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into()))?;
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
     let result = sqlx::query("update webhook_endpoints set enabled = $3, updated_at = now() where id = $1 and organization_id = $2")
-        .bind(id).bind(org).bind(b.enabled).execute(db).await
+        .bind(id).bind(&org).bind(b.enabled).execute(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update webhook endpoint".into()))?;
     if result.rows_affected() == 0 { return Err(ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into())); }
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', $3, 'webhook_endpoint', $4, $5)")
+        .bind(uuid::Uuid::new_v4()).bind(&org)
+        .bind(if b.enabled { "webhook.endpoint.enabled" } else { "webhook.endpoint.disabled" })
+        .bind(id.to_string()).bind(json!({ "enabled": b.enabled }))
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit webhook endpoint update".into()))?;
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit webhook endpoint update".into()))?;
     ok(StatusCode::OK, json!({ "id": id.to_string(), "enabled": b.enabled }))
 }
 async fn h_webhook_delete(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Out {
     let org = { let s = a.lock(); auth(&s, &h)? };
     let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook endpoints require PostgreSQL".into()))?;
     let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into()))?;
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
     let result = sqlx::query("delete from webhook_endpoints where id = $1 and organization_id = $2")
-        .bind(id).bind(org).execute(db).await
+        .bind(id).bind(&org).execute(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not delete webhook endpoint".into()))?;
     if result.rows_affected() == 0 { return Err(ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into())); }
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'webhook.endpoint.deleted', 'webhook_endpoint', $3, '{}'::jsonb)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(id.to_string())
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit webhook endpoint deletion".into()))?;
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit webhook endpoint deletion".into()))?;
     ok(StatusCode::OK, json!({ "id": id.to_string(), "deleted": true }))
 }
 
@@ -821,10 +856,18 @@ async fn h_webhook_rotate_secret(
     let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into()))?;
     let secret = format!("whsec_{}", uuid::Uuid::new_v4().simple());
     let ciphertext = encrypt_webhook_secret(&secret)?;
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
     let result = sqlx::query("update webhook_endpoints set secret_ciphertext = $3, updated_at = now() where id = $1 and organization_id = $2")
-        .bind(id).bind(org).bind(ciphertext).execute(db).await
+        .bind(id).bind(&org).bind(ciphertext).execute(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not rotate webhook signing secret".into()))?;
     if result.rows_affected() == 0 { return Err(ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into())); }
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'webhook.secret.rotated', 'webhook_endpoint', $3, '{}'::jsonb)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(id.to_string())
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit webhook secret rotation".into()))?;
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit webhook secret rotation".into()))?;
     ok(StatusCode::OK, json!({
         "id": id.to_string(), "signing_secret": secret,
         "note": "copy the new signing secret now; it is only shown once"
@@ -1218,6 +1261,19 @@ async fn h_events(State(a): State<App>, h: HeaderMap) -> Out {
     ok(StatusCode::OK, s.events.iter().filter(|e| e.org == org).collect::<Vec<_>>())
 }
 
+async fn h_audit_logs(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "audit history requires PostgreSQL".into(),
+    ))?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object(            'id', id, 'actor_type', actor_type, 'actor_id', actor_id,            'action', action, 'resource_type', resource_type,            'resource_id', resource_id, 'metadata', metadata, 'created_at', created_at         ) from audit_logs where organization_id = $1         order by created_at desc, id desc limit 100"
+    ).bind(org).fetch_all(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load audit history".into()))?;
+    ok(StatusCode::OK, rows)
+}
+
 async fn take_rate_limit_token(db: &PgPool, key_hash: &str, limit: i32) -> Result<bool, sqlx::Error> {
     let request_count: i32 = sqlx::query_scalar(
         "insert into api_rate_limits (key_hash, window_started_at, request_count) \
@@ -1332,6 +1388,7 @@ fn router(app: App) -> Router {
         .route("/v1/idempotency/unknown", get(h_unknown_idempotency))
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/events", get(h_events))
+        .route("/v1/audit-logs", get(h_audit_logs))
         .route("/v1/webhooks", get(h_webhook_list).post(h_webhook_create))
         .route("/v1/webhooks/:id/deliveries", get(h_webhook_deliveries))
         .route("/v1/webhooks/:id/rotate-secret", post(h_webhook_rotate_secret))
@@ -1389,6 +1446,8 @@ mod tests {
         assert_eq!(required_scope(&Method::POST, "/v1/payments"), Some("payments:write"));
         assert_eq!(required_scope(&Method::POST, "/v1/api-keys/abc/rotate"), Some("api_keys:write"));
         assert_eq!(required_scope(&Method::GET, "/v1/webhooks/abc/deliveries"), Some("webhooks:read"));
+        assert_eq!(required_scope(&Method::GET, "/v1/audit-logs"), Some("audit_logs:read"));
+        assert_eq!(required_scope(&Method::POST, "/v1/audit-logs"), None);
         assert_eq!(required_scope(&Method::GET, "/v1/idempotency/unknown"), Some("reconciliation:read"));
         assert_eq!(required_scope(&Method::DELETE, "/v1/webhooks/abc"), Some("webhooks:write"));
 
@@ -1403,6 +1462,7 @@ mod tests {
     #[test]
     fn api_key_scope_validation_rejects_unknown_or_conflicting_scopes() {
         assert!(normalise_scopes(&["payments:read".into()]).is_ok());
+        assert!(normalise_scopes(&["audit_logs:read".into()]).is_ok());
         assert_eq!(normalise_scopes(&[]).unwrap(), vec!["*".to_string()]);
         assert!(normalise_scopes(&["unknown:scope".into()]).is_err());
         assert!(normalise_scopes(&["*".into(), "payments:read".into()]).is_err());
