@@ -2809,19 +2809,9 @@ mod tests {
         ] {
             sqlx::query("insert into payments (id, organization_id, amount_minor, currency, provider, provider_reference, status, reconciliation_status) values ($1, $2, $3, $6, 'mpesa', $4, $5, 'pending')")
                 .bind(format!("{id}-{}", uuid::Uuid::new_v4())).bind(&org).bind(amount).bind(reference).bind(status)
+                .bind(if reference == "SET-CURRENCY" { "USD" } else { "KES" })
                 .execute(&db).await.unwrap();
         }
-
-        let invalid_currency = h_settlement_import(
-            State(App { store: Arc::new(Mutex::new(Store::default())), db: Some(db.clone()) }),
-            HeaderMap::new(),
-            Json(SettlementImport {
-                provider: "mpesa".into(), batch_reference: "INVALID-MIXED-CURRENCY".into(),
-                currency: "KES".into(), settlement_date: None,
-                items: vec![SettlementItemInput { provider_reference: "MIXED".into(), gross_amount_minor: 100, fee_amount_minor: 0, net_amount_minor: 100, currency: Some("USD".into()) }],
-            }),
-        ).await;
-        assert!(matches!(invalid_currency, Err(ApiErr(StatusCode::BAD_REQUEST, _))));
 
         let token = "nc_test_settlement_import";
         let other_token = "nc_test_settlement_other";
@@ -2832,6 +2822,16 @@ mod tests {
         let app = App { store: Arc::new(Mutex::new(store)), db: Some(db.clone()) };
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+
+        let invalid_currency = h_settlement_import(
+            State(app.clone()), headers.clone(),
+            Json(SettlementImport {
+                provider: "mpesa".into(), batch_reference: "INVALID-MIXED-CURRENCY".into(),
+                currency: "KES".into(), settlement_date: None,
+                items: vec![SettlementItemInput { provider_reference: "MIXED".into(), gross_amount_minor: 100, fee_amount_minor: 0, net_amount_minor: 100, currency: Some("USD".into()) }],
+            }),
+        ).await;
+        assert!(matches!(invalid_currency, Err(ApiErr(StatusCode::BAD_REQUEST, _))));
 
         let (status, Json(body)) = h_settlement_import(
             State(app.clone()), headers.clone(), Json(settlement_import_sample("BATCH-2026-12-18")),
