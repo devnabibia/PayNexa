@@ -660,9 +660,11 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
                 }
             }
         }
-        for candidate in staged.events.iter().filter(|e| !live.events.iter().any(|v| v.id == e.id)) {
-            live.events.push(candidate.clone());
-        }
+        let new_events: Vec<Event> = staged.events.iter()
+            .filter(|e| !live.events.iter().any(|v| v.id == e.id))
+            .cloned()
+            .collect();
+        live.events.extend(new_events);
         if let Some(key) = &idem {
             let storage_key = format!("{org}:{key}");
             live.idem.insert(storage_key.clone(), (payment.id.clone(), request_hash.clone()));
