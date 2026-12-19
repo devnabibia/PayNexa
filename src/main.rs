@@ -147,7 +147,7 @@ impl Store {
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() }
 fn hash(k: &str) -> String { hex::encode(Sha256::digest(k.as_bytes())) }
 fn sign(secret: &str, body: &str) -> String {
-    let mut m = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
     m.update(body.as_bytes());
     hex::encode(m.finalize().into_bytes())
 }
@@ -532,7 +532,7 @@ async fn h_webhook_create(State(a): State<App>, h: HeaderMap, Json(b): Json<NewW
         .bind(id).bind(&org).bind(&url).bind(ciphertext).bind(b.description.trim()).bind(&b.event_types)
         .execute(db).await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not save webhook endpoint".into()))?;
     ok(StatusCode::CREATED, json!({
-        "id": id, "url": url, "description": b.description.trim(),
+        "id": id.to_string(), "url": url, "description": b.description.trim(),
         "event_types": b.event_types, "enabled": true, "signing_secret": secret,
         "note": "copy the signing secret now; it is only shown once"
     }))
@@ -735,7 +735,7 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
                 .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not complete idempotency record".into()))?;
         }
         tx.commit().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit payment".into()))?;
-    
+
             Ok(())
         }.await;
         if let Err(error) = persistence_result {
