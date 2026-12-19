@@ -331,7 +331,11 @@ impl App {
 }
 
 async fn load(db: &PgPool) -> Result<Store, sqlx::Error> {
-    let rows: Vec<(String, String, String, Value)> = sqlx::query_as("select kind, id, org, doc from records order by seq").fetch_all(db).await?;
+    // Load compatibility records first. They still contain prototype-only data
+    // such as the webhook signing secret and provider health overrides.
+    let rows: Vec<(String, String, String, Value)> =
+        sqlx::query_as("select kind, id, org, doc from records order by seq")
+            .fetch_all(db).await?;
     let mut s = Store::default();
     let text = |d: &Value, k: &str| d[k].as_str().unwrap_or_default().to_string();
     for (kind, id, org, doc) in rows {
@@ -345,6 +349,78 @@ async fn load(db: &PgPool) -> Result<Store, sqlx::Error> {
             "idem" => { s.idem.insert(id, (text(&doc, "payment"), text(&doc, "request_hash"))); }
             _ => {}
         }
+    }
+
+    // Typed tables are authoritative for financial records. Upsert by ID so
+    // records written by the compatibility layer cannot create duplicates.
+    let orgs: Vec<(String, String)> =
+        sqlx::query_as("select id, name from organizations").fetch_all(db).await?;
+    for (id, name) in orgs {
+        s.orgs.entry(id).and_modify(|o| o.name = name.clone())
+            .or_insert(Org { name, secret: String::new() });
+    }
+    let keys: Vec<(String, String)> =
+        sqlx::query_as("select key_hash, organization_id from api_keys where revoked_at is null")
+            .fetch_all(db).await?;
+    for (key_hash, org) in keys { s.keys.insert(key_hash, org); }
+
+    let invoices: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object(            'id', id, 'org', organization_id, 'reference', reference,            'customer', coalesce(customer_reference, ''), 'amount', amount_minor,            'paid', amount_paid_minor, 'status', status        ) from invoices"
+    ).fetch_all(db).await?;
+    for value in invoices {
+        let id = text(&value, "id");
+        let org = text(&value, "org");
+        let status = match text(&value, "status").as_str() {
+            "paid" => InvStatus::Paid,
+            "partially_paid" => InvStatus::PartiallyPaid,
+            "overpaid" => InvStatus::Overpaid,
+            _ => InvStatus::Open,
+        };
+        let invoice = Invoice {
+            id: id.clone(), org, reference: text(&value, "reference"),
+            customer: text(&value, "customer"),
+            amount: value["amount"].as_i64().unwrap_or_default(),
+            paid: value["paid"].as_i64().unwrap_or_default(), status,
+        };
+        if let Some(existing) = s.invoices.iter_mut().find(|i| i.id == id) {
+            *existing = invoice;
+        } else { s.invoices.push(invoice); }
+    }
+
+    let payments: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object(            'id', p.id, 'org', p.organization_id, 'amount', p.amount_minor,            'currency', trim(p.currency), 'reference', p.reference,            'provider', p.provider, 'status', p.status,            'reconciliation', p.reconciliation_status,            'invoice', i.reference, 'created_at', extract(epoch from p.created_at)::bigint,            'attempts', coalesce((                select jsonb_agg(jsonb_build_object(                    'provider', a.provider, 'ok', (a.status = 'succeeded'),                    'message', coalesce(a.provider_reference, a.failure_message, '')                ) order by a.created_at)                from payment_attempts a                where a.payment_id = p.id and a.organization_id = p.organization_id            ), '[]'::jsonb)        ) from payments p        left join invoices i on i.id = p.invoice_id and i.organization_id = p.organization_id"
+    ).fetch_all(db).await?;
+    for value in payments {
+        let id = text(&value, "id");
+        let org = text(&value, "org");
+        let reconciliation = match text(&value, "reconciliation").as_str() {
+            "matched" => Recon::Matched,
+            "partial" => Recon::Partial,
+            "overpaid" => Recon::Overpaid,
+            "unmatched" => Recon::Unmatched,
+            _ => Recon::Pending,
+        };
+        let attempts: Vec<Attempt> = serde_json::from_value(value["attempts"].clone())
+            .unwrap_or_default();
+        let payment = Payment {
+            id: id.clone(), org, amount: value["amount"].as_i64().unwrap_or_default(),
+            currency: text(&value, "currency"),
+            reference: value["reference"].as_str().map(str::to_owned),
+            provider: value["provider"].as_str().map(str::to_owned),
+            status: text(&value, "status"), attempts, reconciliation,
+            invoice: value["invoice"].as_str().map(str::to_owned),
+            created_at: value["created_at"].as_u64().unwrap_or_default(),
+        };
+        if let Some(existing) = s.payments.iter_mut().find(|p| p.id == id) {
+            *existing = payment;
+        } else { s.payments.push(payment); }
+    }
+
+    let idempotency: Vec<(String, String, String, String)> = sqlx::query_as(
+        "select organization_id, idempotency_key, coalesce(payment_id, ''), request_hash from idempotency_keys"
+    ).fetch_all(db).await?;
+    for (org, key, payment, request_hash) in idempotency {
+        s.idem.insert(format!("{org}:{key}"), (payment, request_hash));
     }
     Ok(s)
 }
