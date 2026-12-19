@@ -17,9 +17,6 @@ const MAX_ATTEMPTS: i32 = 8;
 #[derive(Debug, FromRow)]
 struct DeliveryJob {
     id: Uuid,
-    organization_id: String,
-    endpoint_id: Uuid,
-    event_id: String,
     url: String,
     secret_ciphertext: Vec<u8>,
     payload: Value,
