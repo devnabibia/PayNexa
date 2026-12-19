@@ -1982,7 +1982,7 @@ async fn h_settlement_reprocess(
         let (payment_id, status) = match matches.as_slice() {
             [] => { still_missing += 1; (None, "missing_payment") }
             [one] if one.3 != "succeeded" => { exceptions += 1; (Some(one.0.clone()), "exception") }
-            [one] if one.2 != *item_currency => { currency_mismatches += 1; (Some(one.0.clone()), "currency_mismatch") }
+            [one] if one.2.as_str() != item_currency.as_str() => { currency_mismatches += 1; (Some(one.0.clone()), "currency_mismatch") }
             [one] if one.1 != *gross_amount => { amount_mismatches += 1; (Some(one.0.clone()), "amount_mismatch") }
             [one] => { newly_matched += 1; (Some(one.0.clone()), "matched") }
             _ => { ambiguous += 1; (None, "ambiguous_payment") }
@@ -2291,6 +2291,7 @@ mod tests {
         assert_eq!(required_scope(&Method::GET, "/v1/audit-logs"), Some("audit_logs:read"));
         assert_eq!(required_scope(&Method::GET, "/v1/settlements"), Some("settlements:read"));
         assert_eq!(required_scope(&Method::POST, "/v1/settlements/import"), Some("settlements:write"));
+        assert_eq!(required_scope(&Method::POST, "/v1/settlements/abc/reprocess"), Some("settlements:write"));
         assert_eq!(required_scope(&Method::POST, "/v1/reconciliation/pay_123/match"), Some("reconciliation:write"));
         assert_eq!(required_scope(&Method::POST, "/v1/audit-logs"), None);
         assert_eq!(required_scope(&Method::GET, "/v1/idempotency/unknown"), Some("reconciliation:read"));
@@ -2660,6 +2661,31 @@ mod tests {
         ).await;
         assert!(matches!(duplicate, Err(ApiErr(StatusCode::CONFLICT, _))));
 
+        let late_payment_id = format!("settle-late-{}", uuid::Uuid::new_v4());
+        sqlx::query("insert into payments (id, organization_id, amount_minor, currency, provider, provider_reference, status, reconciliation_status) values ($1, $2, 400, 'KES', 'mpesa', 'SET-MISSING', 'succeeded', 'pending')")
+            .bind(&late_payment_id).bind(&org).execute(&db).await.unwrap();
+        let (reprocess_status, Json(reprocess_body)) = h_settlement_reprocess(
+            State(app.clone()), headers.clone(), Path(batch_id.clone()),
+        ).await.unwrap();
+        assert_eq!(reprocess_status, StatusCode::OK);
+        assert_eq!(reprocess_body["newly_matched"], 1);
+        assert_eq!(reprocess_body["matched_count"], 2);
+        assert_eq!(reprocess_body["review_count"], 4);
+        assert_eq!(reprocess_body["status"], "needs_review");
+
+        let missing_after_reprocess: i64 = sqlx::query_scalar(
+            "select count(*) from settlement_items where batch_id=$1 and organization_id=$2 and match_status='missing_payment'"
+        ).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(missing_after_reprocess, 0);
+        let linked_payment: Option<String> = sqlx::query_scalar(
+            "select payment_id from settlement_items where batch_id=$1 and organization_id=$2 and provider_reference='SET-MISSING'"
+        ).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(linked_payment.as_deref(), Some(late_payment_id.as_str()));
+
+        let (_, Json(updated_list)) = h_settlements(State(app.clone()), headers.clone()).await.unwrap();
+        assert_eq!(updated_list[0]["matched_count"], 2);
+        assert_eq!(updated_list[0]["review_count"], 4);
+
         let mut cross_tenant_headers = HeaderMap::new();
         cross_tenant_headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {other_token}")).unwrap());
         let hidden = h_settlement_get(
@@ -2670,9 +2696,15 @@ mod tests {
         let events: i64 = sqlx::query_scalar("select count(*) from webhook_events where organization_id=$1 and event_type='settlement.batch.imported'")
             .bind(&org).fetch_one(&db).await.unwrap();
         assert_eq!(events, 1);
+        let reprocess_events: i64 = sqlx::query_scalar("select count(*) from webhook_events where organization_id=$1 and event_type='settlement.batch.reprocessed'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(reprocess_events, 1);
         let audits: i64 = sqlx::query_scalar("select count(*) from audit_logs where organization_id=$1 and action='settlement.batch.imported'")
             .bind(&org).fetch_one(&db).await.unwrap();
         assert_eq!(audits, 1);
+        let reprocess_audits: i64 = sqlx::query_scalar("select count(*) from audit_logs where organization_id=$1 and action='settlement.batch.reprocessed'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(reprocess_audits, 1);
 
         sqlx::query("delete from organizations where id in ($1, $2)")
             .bind(&org).bind(&other_org).execute(&db).await.unwrap();
