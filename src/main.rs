@@ -517,18 +517,14 @@ fn required_scope(method: &Method, path: &str) -> Option<&'static str> {
         return Some(if method == Method::GET { "api_keys:read" } else { "api_keys:write" });
     }
     if path == "/v1/payments" || path.starts_with("/v1/payments/") {
-        return match *method {
-            Method::GET => Some("payments:read"),
-            Method::POST => Some("payments:write"),
-            _ => None,
-        };
+        if method == Method::GET { return Some("payments:read"); }
+        if method == Method::POST { return Some("payments:write"); }
+        return None;
     }
     if path == "/v1/invoices" {
-        return match *method {
-            Method::GET => Some("invoices:read"),
-            Method::POST => Some("invoices:write"),
-            _ => None,
-        };
+        if method == Method::GET { return Some("invoices:read"); }
+        if method == Method::POST { return Some("invoices:write"); }
+        return None;
     }
     if path == "/v1/providers" && method == Method::GET {
         return Some("providers:read");
@@ -546,17 +542,21 @@ fn required_scope(method: &Method, path: &str) -> Option<&'static str> {
         return Some("events:read");
     }
     if path.starts_with("/v1/webhooks") {
-        return match *method {
-            Method::GET => Some("webhooks:read"),
-            Method::POST | Method::PATCH | Method::DELETE => Some("webhooks:write"),
-            _ => None,
-        };
+        if method == Method::GET { return Some("webhooks:read"); }
+        if method == Method::POST || method == Method::PATCH || method == Method::DELETE {
+            return Some("webhooks:write");
+        }
+        return None;
     }
     None
 }
 
 fn scope_allows(scopes: &[String], required: Option<&str>) -> bool {
-    required.is_none_or(|needed| scopes.iter().any(|scope| scope == "*" || scope == needed))
+    match required {
+        Some(needed) => scopes.iter().any(|scope| scope == "*" || scope == needed),
+        // Unknown/new routes are denied to restricted keys until explicitly mapped.
+        None => scopes.iter().any(|scope| scope == "*"),
+    }
 }
 
 async fn h_api_keys(State(a): State<App>, h: HeaderMap) -> Out {
@@ -1274,7 +1274,8 @@ mod tests {
         assert!(scope_allows(&read_only, Some("payments:read")));
         assert!(!scope_allows(&read_only, Some("payments:write")));
         assert!(scope_allows(&["*".to_string()], Some("webhooks:write")));
-        assert!(scope_allows(&read_only, None));
+        assert!(!scope_allows(&read_only, None));
+        assert!(scope_allows(&["*".to_string()], None));
     }
 
     #[test]
