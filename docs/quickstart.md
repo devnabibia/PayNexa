@@ -222,7 +222,7 @@ The response returns a signing secret once. Store it securely; the database stor
 cargo run --release --bin webhook_worker
 ```
 
-The worker retries failed requests with bounded backoff. Endpoint verification and receiver-side replay protection are not yet implemented.
+The worker retries failed requests with bounded backoff. PayNexa does not implement endpoint ownership verification. A reference Go receiver is provided below to demonstrate receiver-side signature verification and replay protection.
 
 ## API request limits
 
