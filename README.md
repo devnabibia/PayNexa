@@ -113,3 +113,13 @@ npm run dev
 The dashboard defaults to `http://localhost:8080` for the API. Set `VITE_API_URL` to override it. See [the integration quickstart](docs/quickstart.md) and [OpenAPI contract](docs/openapi.yaml).
 
 The dashboard is an early sandbox console. Webhook delivery, production-grade key management, and real payment-provider connections are not yet implemented.
+
+
+### PostgreSQL integration checks
+
+The Rust CI job runs against PostgreSQL 16. The integration test in
+`tests/postgres_ledger.rs` applies the real migrations and verifies that the
+database rejects empty journals and unbalanced debit/credit totals, while
+accepting balanced entries across multiple currencies. These checks validate
+the database constraint trigger; they do not replace end-to-end payment,
+restart-recovery, or concurrency testing.
