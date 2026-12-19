@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Activity, ArrowDownLeft, ArrowUpRight, Bell, ChevronDown, CircleHelp, Command, CreditCard, FileText, Gauge, KeyRound, Layers3, LogOut, Plus, RefreshCw, Search, Settings2, ShieldCheck, WalletCards, Webhook } from "lucide-react";
+import { Activity, ArrowDownLeft, ArrowUpRight, Bell, ChevronDown, CircleHelp, Command, CreditCard, FileText, Gauge, KeyRound, Layers3, LogOut, Plus, RefreshCw, Search, Settings2, ShieldAlert, ShieldCheck, WalletCards, Webhook } from "lucide-react";
 import "./styles.css";
 
 type Payment = { id: string; amount: number; currency: string; status: string; provider?: string; reference?: string; created_at?: number; reconciliation?: string };
