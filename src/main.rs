@@ -563,6 +563,24 @@ async fn h_webhook_delete(State(a): State<App>, h: HeaderMap, Path(id): Path<Str
     ok(StatusCode::OK, json!({ "id": id.to_string(), "deleted": true }))
 }
 
+async fn h_webhook_rotate_secret(
+    State(a): State<App>, h: HeaderMap, Path(id): Path<String>,
+) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook endpoints require PostgreSQL".into()))?;
+    let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into()))?;
+    let secret = format!("whsec_{}", uuid::Uuid::new_v4().simple());
+    let ciphertext = encrypt_webhook_secret(&secret)?;
+    let result = sqlx::query("update webhook_endpoints set secret_ciphertext = $3, updated_at = now() where id = $1 and organization_id = $2")
+        .bind(id).bind(org).bind(ciphertext).execute(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not rotate webhook signing secret".into()))?;
+    if result.rows_affected() == 0 { return Err(ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into())); }
+    ok(StatusCode::OK, json!({
+        "id": id.to_string(), "signing_secret": secret,
+        "note": "copy the new signing secret now; it is only shown once"
+    }))
+}
+
 async fn h_webhook_deliveries(
     State(a): State<App>, h: HeaderMap, Path(id): Path<String>,
 ) -> Out {
@@ -930,6 +948,7 @@ fn router(app: App) -> Router {
         .route("/v1/events", get(h_events))
         .route("/v1/webhooks", get(h_webhook_list).post(h_webhook_create))
         .route("/v1/webhooks/:id/deliveries", get(h_webhook_deliveries))
+        .route("/v1/webhooks/:id/rotate-secret", post(h_webhook_rotate_secret))
         .route("/v1/webhooks/:id", patch(h_webhook_update).delete(h_webhook_delete))
         .layer(CorsLayer::new()
             .allow_origin(allowed_origins)
