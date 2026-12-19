@@ -204,6 +204,9 @@ paths:
                   properties:
                     idempotency_key: { type: string }
                     request_hash_prefix: { type: string }
+                    payment_reference: { type: string, nullable: true }
+                    amount_minor: { type: integer, format: int64, nullable: true }
+                    currency: { type: string, nullable: true }
                     created_at: { type: string, format: date-time }
         '403': { description: API key lacks reconciliation:read permission }
   /v1/reconciliation:
