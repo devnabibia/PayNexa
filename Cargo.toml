@@ -14,3 +14,6 @@ hex = "0.4"
 uuid = { version = "1.8", features = ["v4"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "json", "migrate", "macros", "uuid"] }
 tower-http = { version = "0.5", features = ["cors"] }
+
+aes-gcm = "0.10"
+url = "2"
