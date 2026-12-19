@@ -1469,6 +1469,41 @@ mod tests {
         assert!(normalise_scopes(&["payments:read".into(), "payments:read".into()]).is_err());
     }
 
+    #[tokio::test]
+    async fn postgres_audit_history_is_tenant_scoped() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let db = PgPoolOptions::new().max_connections(1).connect(&database_url).await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+
+        let org_one = format!("audit-test-{}", uuid::Uuid::new_v4());
+        let org_two = format!("audit-test-{}", uuid::Uuid::new_v4());
+        sqlx::query("insert into organizations (id, name) values ($1, 'Audit tenant one'), ($2, 'Audit tenant two')")
+            .bind(&org_one).bind(&org_two).execute(&db).await.unwrap();
+        sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'audit.test.visible', 'test', 'one', '{}'::jsonb), ($3, $4, 'api_key', 'audit.test.hidden', 'test', 'two', '{}'::jsonb)")
+            .bind(uuid::Uuid::new_v4()).bind(&org_one)
+            .bind(uuid::Uuid::new_v4()).bind(&org_two)
+            .execute(&db).await.unwrap();
+
+        let token = "nc_test_audit_scope_test";
+        let mut store = Store::default();
+        store.keys.insert(hash(token), org_one.clone());
+        let app = App { store: Arc::new(Mutex::new(store)), db: Some(db.clone()) };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+
+        let (status, Json(body)) = h_audit_logs(State(app), headers).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let rows = body.as_array().expect("audit response should be an array");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["action"], "audit.test.visible");
+        assert_ne!(rows[0]["action"], "audit.test.hidden");
+
+        sqlx::query("delete from organizations where id in ($1, $2)")
+            .bind(&org_one).bind(&org_two).execute(&db).await.unwrap();
+    }
+
     #[test]
     fn webhook_url_requires_public_https_destination() {
         assert!(valid_webhook_url("http://example.com/hook").is_err());
