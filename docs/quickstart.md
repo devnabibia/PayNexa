@@ -46,7 +46,7 @@ curl -X POST http://localhost:8080/v1/invoices \
 
 ## 5. Initiate a sandbox payment
 
-Use a unique idempotency key for each logical payment:
+Use a unique idempotency key for each logical payment. Repeating the same key and same request returns the original payment; reusing that key with a different payload returns HTTP 409:
 
 ```bash
 curl -X POST http://localhost:8080/v1/payments \
