@@ -54,12 +54,13 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 | POST | `/v1/reconciliation/run` | Retry eligible unmatched reconciliation |
 | GET | `/v1/events` | List signed events |
 | POST / GET | `/v1/webhooks` | Register and list tenant-scoped webhook endpoints |
+| PATCH / DELETE | `/v1/webhooks/:id` | Enable, disable, or delete a webhook endpoint |
 
 ## Roadmap
 
 1. Replace generic JSON-record persistence with typed relational tables and database-enforced tenant isolation.
 2. Make payment creation and idempotency atomic under concurrent requests.
-3. Complete durable webhook delivery, DNS-pinned SSRF protection, retries, signing verification examples, and delivery logs. Endpoint registration and encrypted secret storage are implemented; payment-event fan-out and a standalone HTTP delivery worker are implemented; deployment wiring and endpoint verification/replay protection remain.
+3. Complete durable webhook delivery, DNS-pinned SSRF protection, retries, signing verification examples, and delivery logs. Endpoint registration and encrypted secret storage are implemented; payment-event fan-out and a standalone HTTP delivery worker are implemented; deployment wiring, endpoint ownership verification, and receiver-side replay protection remain.
 4. Add provider adapter interfaces with explicit sandbox/live modes and secure credential storage.
 5. Add settlement imports, reconciliation rules, exception workflows, and audit trails.
 6. Add a developer dashboard, organization management, API-key rotation, and usage analytics.
