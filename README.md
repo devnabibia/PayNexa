@@ -19,7 +19,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Controlled manual matching for unmatched payments, with currency checks and transactional audit/event records
 - HMAC-SHA256 event signatures
 - Authenticated tenant-scoped webhook endpoint registration and listing
-- AES-256-GCM encryption for endpoint signing secrets (requires `WEBHOOK_ENCRYPTION_KEY`)
+- AES-256-GCM encryption for endpoint and organisation event-signing secrets (requires stable `WEBHOOK_ENCRYPTION_KEY`)
 - Initial HTTPS destination checks rejecting local/private literal addresses
 - PostgreSQL outbox fan-out for payment events
 - Standalone webhook worker with signed delivery, DNS resolution/IP pinning, redirect blocking, timeouts, and exponential retries
@@ -35,12 +35,18 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 cargo run
 ```
 
-The API listens on port `8080` by default. Without `DATABASE_URL`, the prototype uses in-memory storage and loses data on restart. With PostgreSQL, set `PAYNEXA_SIGNUP_TOKEN` to a private random value of at least 32 characters before creating organisations. Browser origins are blocked by default; set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins such as `http://localhost:5173` for local dashboard development.
+The API listens on port `8080` by default. Without `DATABASE_URL`, the prototype uses in-memory storage and loses data on restart. With PostgreSQL, configure both `PAYNEXA_SIGNUP_TOKEN` (at least 32 random characters) and `WEBHOOK_ENCRYPTION_KEY` (64 hexadecimal characters representing 32 random bytes) before starting the API or creating organisations. The encryption key is used for organisation event-signing secrets and webhook endpoint secrets; keep it stable and backed up because losing or changing it makes existing ciphertext unreadable. Browser origins are blocked by default; set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins such as `http://localhost:5173` for local dashboard development.
 
 With PostgreSQL:
 
 ```powershell
 $env:DATABASE_URL="postgres://user:password@localhost:5432/paynexa"
+$keyBytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($keyBytes)
+$env:WEBHOOK_ENCRYPTION_KEY = [Convert]::ToHexString($keyBytes).ToLower()
+$inviteBytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($inviteBytes)
+$env:PAYNEXA_SIGNUP_TOKEN = [Convert]::ToHexString($inviteBytes).ToLower()
 cargo run
 ```
 
