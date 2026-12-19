@@ -577,6 +577,9 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
     };
 
     if let Some(db) = &a.db {
+        // Keep reservation cleanup outside the transaction closure so every
+        // persistence error (including early validation returns) releases it.
+        let persistence_result: Result<(), ApiErr> = async {
         let body = serde_json::to_value(&payment).map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode payment".into()))?;
         let mut tx = db.begin().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start payment transaction".into()))?;
         let mut invoice_id: Option<String> = None;
@@ -640,6 +643,16 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
                 .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not complete idempotency record".into()))?;
         }
         tx.commit().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit payment".into()))?;
+    
+            Ok(())
+        }.await;
+        if let Err(error) = persistence_result {
+            if let Some(key) = &idem {
+                let _ = sqlx::query("delete from idempotency_keys where organization_id = $1 and idempotency_key = $2 and response_body is null")
+                    .bind(&org).bind(key).execute(db).await;
+            }
+            return Err(error);
+        }
     }
 
     // Publish only this payment's staged changes after durable persistence.
