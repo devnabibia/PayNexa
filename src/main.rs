@@ -2032,7 +2032,13 @@ async fn h_settlement_manual_match(
 
     sqlx::query("update settlement_items set payment_id = $3, match_status = 'matched' where id = $1 and organization_id = $2")
         .bind(item_id).bind(&org).bind(payment_id).execute(&mut *tx).await
-        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not save manual settlement match".into()))?;
+        .map_err(|error| {
+            if error.as_database_error().is_some_and(|database| database.code().as_deref() == Some("23505")) {
+                ApiErr(StatusCode::CONFLICT, "payment is already linked to another matched settlement line".into())
+            } else {
+                ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not save manual settlement match".into())
+            }
+        })?;
     let review_count: i64 = sqlx::query_scalar(
         "select count(*) from settlement_items where batch_id = $1 and organization_id = $2 and match_status <> 'matched'"
     ).bind(batch_id).bind(&org).fetch_one(&mut *tx).await
@@ -2170,7 +2176,13 @@ async fn h_settlement_reprocess(
              where id = $1 and organization_id = $2"
         ).bind(item_id).bind(&org).bind(payment_id).bind(status)
             .execute(&mut *tx).await
-            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update settlement match result".into()))?;
+            .map_err(|error| {
+                if error.as_database_error().is_some_and(|database| database.code().as_deref() == Some("23505")) {
+                    ApiErr(StatusCode::CONFLICT, "payment is already linked to another matched settlement line".into())
+                } else {
+                    ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update settlement match result".into())
+                }
+            })?;
     }
 
     let review_count: i64 = sqlx::query_scalar(
