@@ -93,6 +93,8 @@ enum InvStatus { Open, PartiallyPaid, Paid, Overpaid }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Attempt { provider: String, ok: bool, message: String }
+type ReconciliationRow = (String, String, i64, String, String, i64, i64, String);
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Payment {
     id: String,
@@ -1310,7 +1312,7 @@ async fn h_recon_run(State(a): State<App>, h: HeaderMap) -> Out {
         };
         let mut tx = db.begin().await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start reconciliation transaction".into()))?;
-        let rows: Vec<(String, String, i64, String, String, i64, i64, String)> = sqlx::query_as(
+        let rows: Vec<ReconciliationRow> = sqlx::query_as(
             "select p.id, p.reference, p.amount_minor, trim(p.currency),                    i.id, i.amount_minor, i.amount_paid_minor, trim(i.currency)             from payments p             join invoices i on i.organization_id = p.organization_id and i.reference = p.reference             where p.organization_id = $1 and p.status = 'succeeded'               and p.reconciliation_status = 'unmatched' and p.invoice_id is null               and p.reference is not null and i.status <> 'void'             order by i.id, p.created_at, p.id             for update of p, i"
         ).bind(&org).fetch_all(&mut *tx).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load payments for reconciliation".into()))?;
