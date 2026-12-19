@@ -286,9 +286,11 @@ async fn postgres_webhook_worker_claim_query_uses_skip_locked_queue_semantics() 
         "select d.id from webhook_deliveries d \
          join webhook_endpoints e on e.id = d.endpoint_id and e.organization_id = d.organization_id \
          join webhook_events ev on ev.id = d.event_id and ev.organization_id = d.organization_id \
-         where e.enabled = true and d.status = 'pending' \
+         where e.enabled = true and d.status = 'pending' and d.endpoint_id = $1 and d.organization_id = $2 \
          order by d.next_attempt_at, d.created_at limit 10 for update of d skip locked"
     )
+    .bind(endpoint_id)
+    .bind(&org)
     .fetch_optional(&mut *first)
     .await
     .expect("worker queue claim query should be valid PostgreSQL");
@@ -299,9 +301,11 @@ async fn postgres_webhook_worker_claim_query_uses_skip_locked_queue_semantics() 
         "select d.id from webhook_deliveries d \
          join webhook_endpoints e on e.id = d.endpoint_id and e.organization_id = d.organization_id \
          join webhook_events ev on ev.id = d.event_id and ev.organization_id = d.organization_id \
-         where e.enabled = true and d.status = 'pending' \
+         where e.enabled = true and d.status = 'pending' and d.endpoint_id = $1 and d.organization_id = $2 \
          order by d.next_attempt_at, d.created_at limit 10 for update of d skip locked"
     )
+    .bind(endpoint_id)
+    .bind(&org)
     .fetch_optional(&mut *second)
     .await
     .expect("second worker claim query should be valid PostgreSQL");
