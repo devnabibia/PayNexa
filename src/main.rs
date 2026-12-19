@@ -1797,6 +1797,9 @@ async fn h_settlement_import(
         if !valid_settlement_currency(&item_currency) {
             return Err(bad("each settlement item currency must be a three-letter uppercase ISO code"));
         }
+        if item_currency != currency {
+            return Err(bad("all settlement items must use the batch currency"));
+        }
 
         let matches: Vec<SettlementPaymentMatch> = sqlx::query_as(
             "select id, amount_minor, trim(currency), status from payments \
@@ -1805,30 +1808,25 @@ async fn h_settlement_import(
         ).bind(&org).bind(&provider).bind(provider_reference).fetch_all(&mut *tx).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not match settlement item to a payment".into()))?;
 
-        let (payment_id, status) = if item_currency != currency {
-            currency_mismatch_count += 1;
-            (None, "currency_mismatch")
-        } else {
-            match matches.as_slice() {
-                [] => { unmatched_count += 1; (None, "missing_payment") }
-                [one] => {
-                    let payment_id = Some(one.0.clone());
-                    if one.2 != item_currency {
-                        currency_mismatch_count += 1;
-                        (payment_id, "currency_mismatch")
-                    } else if one.3 != "succeeded" {
-                        exception_count += 1;
-                        (payment_id, "exception")
-                    } else if one.1 != item.gross_amount_minor {
-                        amount_mismatch_count += 1;
-                        (payment_id, "amount_mismatch")
-                    } else {
-                        matched_count += 1;
-                        (payment_id, "matched")
-                    }
+        let (payment_id, status) = match matches.as_slice() {
+            [] => { unmatched_count += 1; (None, "missing_payment") }
+            [one] => {
+                let payment_id = Some(one.0.clone());
+                if one.2 != item_currency {
+                    currency_mismatch_count += 1;
+                    (payment_id, "currency_mismatch")
+                } else if one.3 != "succeeded" {
+                    exception_count += 1;
+                    (payment_id, "exception")
+                } else if one.1 != item.gross_amount_minor {
+                    amount_mismatch_count += 1;
+                    (payment_id, "amount_mismatch")
+                } else {
+                    matched_count += 1;
+                    (payment_id, "matched")
                 }
-                _ => { ambiguous_count += 1; (None, "ambiguous_payment") }
             }
+            _ => { ambiguous_count += 1; (None, "ambiguous_payment") }
         };
 
         prepared.push(PreparedSettlementItem {
@@ -2781,10 +2779,9 @@ mod tests {
                 SettlementItemInput { provider_reference: "SET-MATCH".into(), gross_amount_minor: 1000, fee_amount_minor: 20, net_amount_minor: 980, currency: None },
                 SettlementItemInput { provider_reference: "SET-MISSING".into(), gross_amount_minor: 400, fee_amount_minor: 0, net_amount_minor: 400, currency: None },
                 SettlementItemInput { provider_reference: "SET-AMOUNT".into(), gross_amount_minor: 1300, fee_amount_minor: 30, net_amount_minor: 1270, currency: None },
-                SettlementItemInput { provider_reference: "SET-CURRENCY".into(), gross_amount_minor: 700, fee_amount_minor: 20, net_amount_minor: 680, currency: Some("USD".into()) },
+                SettlementItemInput { provider_reference: "SET-CURRENCY".into(), gross_amount_minor: 700, fee_amount_minor: 20, net_amount_minor: 680, currency: None },
                 SettlementItemInput { provider_reference: "SET-AMBIGUOUS".into(), gross_amount_minor: 300, fee_amount_minor: 10, net_amount_minor: 290, currency: None },
                 SettlementItemInput { provider_reference: "SET-FAILED".into(), gross_amount_minor: 200, fee_amount_minor: 5, net_amount_minor: 195, currency: None },
-                SettlementItemInput { provider_reference: "SET-CURRENCY-MISSING".into(), gross_amount_minor: 50, fee_amount_minor: 0, net_amount_minor: 50, currency: Some("USD".into()) },
             ],
         }
     }
@@ -2810,10 +2807,21 @@ mod tests {
             ("settle-pay-5", "SET-AMBIGUOUS", 300_i64, "succeeded"),
             ("settle-pay-6", "SET-FAILED", 200_i64, "failed"),
         ] {
-            sqlx::query("insert into payments (id, organization_id, amount_minor, currency, provider, provider_reference, status, reconciliation_status) values ($1, $2, $3, 'KES', 'mpesa', $4, $5, 'pending')")
+            sqlx::query("insert into payments (id, organization_id, amount_minor, currency, provider, provider_reference, status, reconciliation_status) values ($1, $2, $3, $6, 'mpesa', $4, $5, 'pending')")
                 .bind(format!("{id}-{}", uuid::Uuid::new_v4())).bind(&org).bind(amount).bind(reference).bind(status)
                 .execute(&db).await.unwrap();
         }
+
+        let invalid_currency = h_settlement_import(
+            State(App { store: Arc::new(Mutex::new(Store::default())), db: Some(db.clone()) }),
+            HeaderMap::new(),
+            Json(SettlementImport {
+                provider: "mpesa".into(), batch_reference: "INVALID-MIXED-CURRENCY".into(),
+                currency: "KES".into(), settlement_date: None,
+                items: vec![SettlementItemInput { provider_reference: "MIXED".into(), gross_amount_minor: 100, fee_amount_minor: 0, net_amount_minor: 100, currency: Some("USD".into()) }],
+            }),
+        ).await;
+        assert!(matches!(invalid_currency, Err(ApiErr(StatusCode::BAD_REQUEST, _))));
 
         let token = "nc_test_settlement_import";
         let other_token = "nc_test_settlement_other";
@@ -2830,32 +2838,28 @@ mod tests {
         ).await.unwrap();
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(body["status"], "needs_review");
-        assert_eq!(body["item_count"], 7);
-        assert_eq!(body["gross_amount_minor"], 3950);
+        assert_eq!(body["item_count"], 6);
+        assert_eq!(body["gross_amount_minor"], 3900);
         assert_eq!(body["fee_amount_minor"], 85);
-        assert_eq!(body["net_amount_minor"], 3865);
+        assert_eq!(body["net_amount_minor"], 3815);
         assert_eq!(body["matched"], 1);
         assert_eq!(body["missing_payment"], 1);
         assert_eq!(body["amount_mismatch"], 1);
-        assert_eq!(body["currency_mismatch"], 2);
+        assert_eq!(body["currency_mismatch"], 1);
         assert_eq!(body["ambiguous_payment"], 1);
-        let orphan_currency_status: String = sqlx::query_scalar(
-            "select match_status from settlement_items where organization_id=$1 and provider_reference='SET-CURRENCY-MISSING'"
-        ).bind(&org).fetch_one(&db).await.unwrap();
-        assert_eq!(orphan_currency_status, "currency_mismatch");
         assert_eq!(body["exception"], 1);
 
         let batch_id = body["id"].as_str().unwrap().to_string();
         let item_rows: Vec<(String, i64)> = sqlx::query_as(
             "select match_status, count(*) from settlement_items where organization_id=$1 and batch_id=$2 group by match_status"
         ).bind(&org).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).fetch_all(&db).await.unwrap();
-        assert_eq!(item_rows.iter().map(|(_, count)| *count).sum::<i64>(), 7);
+        assert_eq!(item_rows.iter().map(|(_, count)| *count).sum::<i64>(), 6);
 
         let (detail_status, Json(detail)) = h_settlement_get(
             State(app.clone()), headers.clone(), Path(batch_id.clone()),
         ).await.unwrap();
         assert_eq!(detail_status, StatusCode::OK);
-        assert_eq!(detail["items"].as_array().unwrap().len(), 7);
+        assert_eq!(detail["items"].as_array().unwrap().len(), 6);
 
         let (list_status, Json(list)) = h_settlements(State(app.clone()), headers.clone()).await.unwrap();
         assert_eq!(list_status, StatusCode::OK);
@@ -2875,7 +2879,7 @@ mod tests {
         assert_eq!(reprocess_status, StatusCode::OK);
         assert_eq!(reprocess_body["newly_matched"], 1);
         assert_eq!(reprocess_body["matched_count"], 2);
-        assert_eq!(reprocess_body["review_count"], 5);
+        assert_eq!(reprocess_body["review_count"], 4);
         assert_eq!(reprocess_body["status"], "needs_review");
 
         let missing_after_reprocess: i64 = sqlx::query_scalar(
@@ -2921,7 +2925,7 @@ mod tests {
         ).await.unwrap();
         assert_eq!(manual_status, StatusCode::OK);
         assert_eq!(manual_body["matched_count"], 3);
-        assert_eq!(manual_body["review_count"], 4);
+        assert_eq!(manual_body["review_count"], 3);
 
         let second_manual = h_settlement_manual_match(
             State(app.clone()),
@@ -2945,7 +2949,7 @@ mod tests {
 
         let (_, Json(updated_list)) = h_settlements(State(app.clone()), headers.clone()).await.unwrap();
         assert_eq!(updated_list[0]["matched_count"], 3);
-        assert_eq!(updated_list[0]["review_count"], 4);
+        assert_eq!(updated_list[0]["review_count"], 3);
 
         let mut cross_tenant_headers = HeaderMap::new();
         cross_tenant_headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {other_token}")).unwrap());
