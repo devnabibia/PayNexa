@@ -598,6 +598,12 @@ struct SettlementItemInput {
     currency: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ManualSettlementMatch {
+    payment_id: String,
+    reason: String,
+}
+
 struct PreparedSettlementItem {
     id: uuid::Uuid,
     input: SettlementItemInput,
@@ -1946,6 +1952,158 @@ async fn h_settlements(State(a): State<App>, h: HeaderMap) -> Out {
     ok(StatusCode::OK, rows)
 }
 
+async fn h_settlement_manual_match(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path((batch_id, item_id)): Path<(String, String)>,
+    Json(body): Json<ManualSettlementMatch>,
+) -> Out {
+    let org = { let store = a.lock(); auth(&store, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "manual settlement matching requires PostgreSQL".into(),
+    ))?;
+    let batch_id = uuid::Uuid::parse_str(&batch_id)
+        .map_err(|_| ApiErr(StatusCode::NOT_FOUND, "settlement batch not found".into()))?;
+    let item_id = uuid::Uuid::parse_str(&item_id)
+        .map_err(|_| ApiErr(StatusCode::NOT_FOUND, "settlement item not found".into()))?;
+    let payment_id = body.payment_id.trim();
+    let reason = body.reason.trim();
+    if payment_id.is_empty() || payment_id.len() > 160 {
+        return Err(bad("payment_id must be 1-160 characters"));
+    }
+    if reason.len() < 6 || reason.len() > 500 || reason.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(bad("reason must be 6-500 printable characters"));
+    }
+    let secret = {
+        let store = a.lock();
+        store.orgs.get(&org).map(|record| record.secret.clone()).unwrap_or_default()
+    };
+    if secret.is_empty() {
+        return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "organisation event-signing secret is unavailable".into()));
+    }
+
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start manual settlement match".into()))?;
+    let batch: Option<(String, String)> = sqlx::query_as(
+        "select provider, trim(currency) from settlement_batches where id = $1 and organization_id = $2 for update"
+    ).bind(batch_id).bind(&org).fetch_optional(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load settlement batch".into()))?;
+    let (batch_provider, batch_currency) = batch
+        .ok_or(ApiErr(StatusCode::NOT_FOUND, "settlement batch not found".into()))?;
+
+    let item: Option<(String, String, i64, String, String)> = sqlx::query_as(
+        "select provider, provider_reference, gross_amount_minor, trim(currency), match_status \
+         from settlement_items where id = $1 and batch_id = $2 and organization_id = $3 for update"
+    ).bind(item_id).bind(batch_id).bind(&org).fetch_optional(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load settlement item".into()))?;
+    let (item_provider, provider_reference, gross_amount, item_currency, match_status) = item
+        .ok_or(ApiErr(StatusCode::NOT_FOUND, "settlement item not found".into()))?;
+    if match_status == "matched" {
+        return Err(ApiErr(StatusCode::CONFLICT, "settlement item is already matched".into()));
+    }
+
+    let payment: Option<(String, i64, String, String)> = sqlx::query_as(
+        "select provider, amount_minor, trim(currency), status from payments \
+         where id = $1 and organization_id = $2 for update"
+    ).bind(payment_id).bind(&org).fetch_optional(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load selected payment".into()))?;
+    let (payment_provider, payment_amount, payment_currency, payment_status) = payment
+        .ok_or(ApiErr(StatusCode::NOT_FOUND, "selected payment not found for this organisation".into()))?;
+    if payment_status != "succeeded" {
+        return Err(ApiErr(StatusCode::CONFLICT, "only successful payments can be linked to a settlement item".into()));
+    }
+    if payment_provider != batch_provider || payment_provider != item_provider {
+        return Err(ApiErr(StatusCode::CONFLICT, "payment and settlement provider do not match".into()));
+    }
+    if payment_currency != batch_currency || payment_currency != item_currency {
+        return Err(ApiErr(StatusCode::CONFLICT, "payment, batch, and settlement item currencies do not match".into()));
+    }
+    if payment_amount != gross_amount {
+        return Err(ApiErr(StatusCode::CONFLICT, "payment amount does not match settlement gross amount".into()));
+    }
+    let already_linked: bool = sqlx::query_scalar(
+        "select exists(select 1 from settlement_items where organization_id = $1 and payment_id = $2 and match_status = 'matched' and id <> $3)"
+    ).bind(&org).bind(payment_id).bind(item_id).fetch_one(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not check existing settlement links".into()))?;
+    if already_linked {
+        return Err(ApiErr(StatusCode::CONFLICT, "payment is already linked to another settlement item".into()));
+    }
+
+    sqlx::query("update settlement_items set payment_id = $3, match_status = 'matched' where id = $1 and organization_id = $2")
+        .bind(item_id).bind(&org).bind(payment_id).execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not save manual settlement match".into()))?;
+    let review_count: i64 = sqlx::query_scalar(
+        "select count(*) from settlement_items where batch_id = $1 and organization_id = $2 and match_status <> 'matched'"
+    ).bind(batch_id).bind(&org).fetch_one(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not summarize settlement batch".into()))?;
+    let matched_count: i64 = sqlx::query_scalar(
+        "select count(*) from settlement_items where batch_id = $1 and organization_id = $2 and match_status = 'matched'"
+    ).bind(batch_id).bind(&org).fetch_one(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not summarize settlement batch".into()))?;
+    let batch_status = if review_count == 0 { "matched" } else { "needs_review" };
+    sqlx::query("update settlement_batches set status = $3 where id = $1 and organization_id = $2")
+        .bind(batch_id).bind(&org).bind(batch_status).execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update settlement batch status".into()))?;
+
+    let event_type = "settlement.item.manually_matched";
+    let event_body = json!({
+        "type": event_type,
+        "created_at": now(),
+        "data": {
+            "batch_id": batch_id.to_string(),
+            "item_id": item_id.to_string(),
+            "payment_id": payment_id,
+            "provider_reference": provider_reference,
+            "reason": reason,
+            "matched_count": matched_count,
+            "review_count": review_count,
+            "batch_status": batch_status
+        }
+    }).to_string();
+    let event = Event {
+        id: uid("evt"), org: org.clone(), r#type: event_type.into(),
+        signature: sign(&secret, &event_body), body: event_body.clone(),
+    };
+    let payload: Value = serde_json::from_str(&event_body)
+        .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode manual settlement event".into()))?;
+    sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, $3, $4, $5)")
+        .bind(&event.id).bind(&org).bind(event_type).bind(payload).bind(&event.signature)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist manual settlement event".into()))?;
+    sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) select $1, organization_id, id, $2 from webhook_endpoints where organization_id = $3 and enabled = true and (cardinality(event_types) = 0 or $4 = any(event_types)) on conflict (endpoint_id, event_id) do nothing")
+        .bind(uuid::Uuid::new_v4()).bind(&event.id).bind(&org).bind(event_type)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not queue manual settlement event".into()))?;
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'settlement.item.manually_matched', 'settlement_item', $3, $4)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(item_id.to_string())
+        .bind(json!({
+            "batch_id": batch_id.to_string(),
+            "payment_id": payment_id,
+            "provider_reference": provider_reference,
+            "reason": reason
+        }))
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit manual settlement match".into()))?;
+
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit manual settlement match".into()))?;
+    {
+        let mut store = a.lock();
+        store.touch("event", event.id.clone());
+        store.events.push(event);
+    }
+    a.flush().await;
+    ok(StatusCode::OK, json!({
+        "batch_id": batch_id.to_string(),
+        "item_id": item_id.to_string(),
+        "payment_id": payment_id,
+        "matched_count": matched_count,
+        "review_count": review_count,
+        "status": batch_status
+    }))
+}
+
 async fn h_settlement_reprocess(
     State(a): State<App>,
     h: HeaderMap,
@@ -2246,6 +2404,7 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/reconciliation/:id/match", post(h_recon_match))
         .route("/v1/settlements", get(h_settlements).post(h_settlement_import))
+        .route("/v1/settlements/:id/items/:item_id/match", post(h_settlement_manual_match))
         .route("/v1/settlements/:id/reprocess", post(h_settlement_reprocess))
         .route("/v1/settlements/:id", get(h_settlement_get))
         .route("/v1/events", get(h_events))
