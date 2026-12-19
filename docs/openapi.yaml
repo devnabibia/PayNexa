@@ -188,6 +188,24 @@ paths:
       responses:
         '200': { description: Payment }
         '404': { description: Payment not found }
+  /v1/idempotency/unknown:
+    get:
+      summary: List uncertain payment outcomes for this organisation
+      description: Returns up to 100 idempotency reservations whose provider outcome is unknown. Requires reconciliation:read. These keys are blocked from automatic retries and must be checked with the provider before manual recovery.
+      responses:
+        '200':
+          description: Tenant-scoped unknown outcomes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    idempotency_key: { type: string }
+                    request_hash_prefix: { type: string }
+                    created_at: { type: string, format: date-time }
+        '403': { description: API key lacks reconciliation:read permission }
   /v1/reconciliation:
     get:
       summary: Reconciliation summary
