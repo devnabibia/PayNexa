@@ -260,6 +260,33 @@ The worker polls PostgreSQL, claims jobs with `FOR UPDATE SKIP LOCKED`, sends th
 
 The receiver should reject stale timestamps, compare signatures in constant time, and deduplicate delivery IDs. Receiver-side replay protection is not supplied by the sender.
 
+## 12. Run the reference Go webhook receiver
+
+The repository includes a receiver at `examples/webhook-receiver-go`. It verifies the exact raw request body using HMAC-SHA256, rejects timestamps more than five minutes from the receiver clock, checks that the event header matches the signed JSON body, and stores each `PayNexa-Delivery` ID in PostgreSQL. A duplicate delivery receives HTTP `200`; a new delivery receives HTTP `202`. Invalid signatures receive HTTP `401`.
+
+Apply the receiver inbox table to the PostgreSQL database that the receiver will use (this may be separate from PayNexa):
+
+```powershell
+psql $env:DATABASE_URL -f examples/webhook-receiver-go/schema.sql
+```
+
+Run the receiver from the repository root:
+
+```powershell
+Set-Location examples/webhook-receiver-go
+go mod tidy
+go test ./...
+$env:PAYNEXA_WEBHOOK_SECRET = "PASTE_THE_SIGNING_SECRET_RETURNED_BY_PAYNEXA"
+$env:PORT = "8081"
+go run .
+```
+
+Register the receiver in PayNexa at `https://YOUR_PUBLIC_HOST/webhooks/paynexa` and paste the one-time `signing_secret` returned by `POST /v1/webhooks` into `PAYNEXA_WEBHOOK_SECRET`. PayNexa requires a publicly routable HTTPS destination; `localhost` and private addresses are rejected. For local testing, expose port `8081` through a trusted HTTPS tunnel and use its public HTTPS URL.
+
+The sample stores the verified event in an inbox table and acknowledges duplicates. In a real integration, perform business updates in the same database transaction as the inbox insert, or create an outbox row in that transaction before acknowledging. Avoid non-idempotent external side effects directly in the HTTP handler. Keep the signing secret private and rotate it in the PayNexa dashboard if exposed.
+
+This is an integration example, not a managed receiver or an endpoint-ownership verification service. Each integrator remains responsible for deployment security, monitoring, retention, and business processing.
+
 The Render Blueprint provisions the API, dashboard, and PostgreSQL database. Before creating organisations, set `PAYNEXA_SIGNUP_TOKEN` on the API service to a private random value of at least 32 characters. For a newly created service, Render prompts for the Blueprint's `sync: false` value. For an API service that already exists, add this variable manually: open the API service in the Render Dashboard, choose **Environment**, add `PAYNEXA_SIGNUP_TOKEN`, and save/deploy the change. Render only prompts for `sync: false` values during initial Blueprint creation; later Blueprint syncs do not add the value to existing services. The signup endpoint returns an error until the token is configured. `PAYNEXA_RATE_LIMIT_PER_MINUTE` defaults to 120. Also configure `WEBHOOK_ENCRYPTION_KEY` (64 hex characters) before registering webhook endpoints. Never put these secrets in the dashboard's `VITE_*` variables.
 
 The Blueprint intentionally does not create a worker because background workers are not available on the Free compute plan. Create a separate Background Worker using the same repository/branch and Dockerfile, set the Docker command to `/usr/local/bin/webhook_worker`, and attach the same `DATABASE_URL` and `WEBHOOK_ENCRYPTION_KEY` values as the API. This requires paid worker compute. The API/dashboard can be deployed independently for sandbox exploration, but webhook deliveries remain queued until a worker is running.
