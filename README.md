@@ -66,6 +66,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 | POST / GET | `/v1/settlements` | Import and list provider settlement batches |
 | GET | `/v1/settlements/:id` | View settlement batch items and matching outcomes |
 | POST | `/v1/settlements/:id/reprocess` | Recheck unresolved items against newly recorded payments |
+| POST | `/v1/settlements/:id/items/:item_id/match` | Manually resolve an eligible settlement line with audit reason |
 | GET | `/v1/providers` | List available sandbox providers |
 | POST | `/v1/providers/:id/health` | Set sandbox provider availability |
 | POST / GET | `/v1/invoices` | Create and list invoices |
@@ -86,7 +87,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 2. Make payment creation and idempotency atomic under concurrent requests.
 3. Complete webhook production hardening: endpoint ownership verification, receiver-side replay protection, operational delivery logs, and a managed worker deployment. Endpoint registration, encrypted secret storage, transactional payment-event fan-out, DNS-pinned SSRF checks, signed delivery, and bounded retries are implemented in code.
 4. Add provider adapter interfaces with explicit sandbox/live modes and secure credential storage.
-5. Extend settlement reconciliation with manual exception resolution and provider-specific file adapters; batch import, duplicate protection, line matching, late-payment reprocessing, and audit/event fan-out are implemented.
+5. Extend settlement reconciliation with provider-specific file adapters and automated provider statement ingestion; batch import, duplicate protection, late-payment reprocessing, manual exception resolution with financial safeguards, and audit/event fan-out are implemented.
 6. Extend the developer dashboard with real user authentication, organisation administration, and usage analytics; scoped API keys are already available.
 7. Add regulated-provider integrations only through approved commercial and compliance arrangements.
 
