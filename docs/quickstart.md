@@ -77,6 +77,21 @@ npm run dev
 
 Set `VITE_API_URL` to the API origin if it is not running on localhost:8080.
 
+## 7. Register a webhook endpoint
+
+PostgreSQL and a 32-byte encryption key are required. Set `WEBHOOK_ENCRYPTION_KEY` to 64 hexadecimal characters. Never commit the key.
+
+Register an HTTPS destination using the same bearer API key:
+
+```bash
+curl -X POST http://localhost:8080/v1/webhooks \
+  -H 'Authorization: Bearer YOUR_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com/payments/webhook","description":"Payments listener","event_types":["payment.succeeded","payment.failed"]}'
+```
+
+The response returns a signing secret once. Store it securely; the database stores only AES-256-GCM ciphertext. List configured endpoints with `GET /v1/webhooks`. Registration does not trigger outbound delivery yet: the worker, event fan-out, DNS/IP pinning, and retry loop are still under development.
+
 ## Production limitations
 
 Do not use this prototype to collect real customer funds. Before production, PayNexa still needs durable database-backed domain repositories, atomic cross-instance idempotency, credential rotation and revocation, authenticated organisation onboarding, outbound webhook delivery with retries, provider callback verification, live provider certification, observability, backup/restore testing, independent security review, and legal/regulatory review for each market. Use licensed payment providers and obtain required approvals before processing live transactions.
