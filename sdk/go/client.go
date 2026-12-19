@@ -66,55 +66,55 @@ func (e *APIError) Error() string {
 
 // Attempt is one provider attempt made for a payment.
 type Attempt struct {
-	Provider string \`json:"provider"\`
-	OK       bool   \`json:"ok"\`
-	Message  string \`json:"message"\`
+	Provider string `json:"provider"`
+	OK       bool   `json:"ok"`
+	Message  string `json:"message"`
 }
 
 // Payment is the normalized payment response returned by PayNexa.
 type Payment struct {
-	ID             string    \`json:"id"\`
-	Amount         int64     \`json:"amount"\`
-	Currency       string    \`json:"currency"\`
-	Reference      string    \`json:"reference"\`
-	Provider       string    \`json:"provider"\`
-	Status         string    \`json:"status"\`
-	Attempts       []Attempt \`json:"attempts"\`
-	Reconciliation string    \`json:"reconciliation"\`
-	Invoice        *string   \`json:"invoice"\`
-	CreatedAt      uint64    \`json:"created_at"\`
+	ID             string    `json:"id"`
+	Amount         int64     `json:"amount"`
+	Currency       string    `json:"currency"`
+	Reference      string    `json:"reference"`
+	Provider       string    `json:"provider"`
+	Status         string    `json:"status"`
+	Attempts       []Attempt `json:"attempts"`
+	Reconciliation string    `json:"reconciliation"`
+	Invoice        *string   `json:"invoice"`
+	CreatedAt      uint64    `json:"created_at"`
 }
 
 // PaymentRouting controls provider preference and failover.
 type PaymentRouting struct {
-	Prefer   []string \`json:"prefer,omitempty"\`
-	Failover *bool    \`json:"failover,omitempty"\`
+	Prefer   []string `json:"prefer,omitempty"`
+	Failover *bool    `json:"failover,omitempty"`
 }
 
 // CreatePaymentRequest contains the fields accepted by POST /v1/payments.
 type CreatePaymentRequest struct {
-	Amount    int64          \`json:"amount"\`
-	Currency  string         \`json:"currency,omitempty"\`
-	Reference string         \`json:"reference,omitempty"\`
-	Phone     string         \`json:"phone,omitempty"\`
-	Routing   PaymentRouting \`json:"routing,omitempty"\`
+	Amount    int64          `json:"amount"`
+	Currency  string         `json:"currency,omitempty"`
+	Reference string         `json:"reference,omitempty"`
+	Phone     string         `json:"phone,omitempty"`
+	Routing   PaymentRouting `json:"routing,omitempty"`
 }
 
 // Invoice is the normalized invoice response returned by PayNexa.
 type Invoice struct {
-	ID        string \`json:"id"\`
-	Reference string \`json:"reference"\`
-	Customer  string \`json:"customer"\`
-	Amount    int64  \`json:"amount"\`
-	Paid      int64  \`json:"paid"\`
-	Status    string \`json:"status"\`
+	ID        string `json:"id"`
+	Reference string `json:"reference"`
+	Customer  string `json:"customer"`
+	Amount    int64  `json:"amount"`
+	Paid      int64  `json:"paid"`
+	Status    string `json:"status"`
 }
 
 // CreateInvoiceRequest contains the fields accepted by POST /v1/invoices.
 type CreateInvoiceRequest struct {
-	Reference string \`json:"reference"\`
-	Customer  string \`json:"customer,omitempty"\`
-	Amount    int64  \`json:"amount"\`
+	Reference string `json:"reference"`
+	Customer  string `json:"customer,omitempty"`
+	Amount    int64  `json:"amount"`
 }
 
 func (c *Client) do(ctx context.Context, method, path string, input, output any, headers map[string]string) error {
