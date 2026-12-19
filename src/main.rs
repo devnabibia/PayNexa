@@ -544,19 +544,19 @@ async fn h_api_key_rotate(
     let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "API key management requires PostgreSQL".into()))?;
     let mut tx = db.begin().await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
-    let old_hash: Option<String> = sqlx::query_scalar(
-        "update api_keys set revoked_at = now() where id = $1 and organization_id = $2 and revoked_at is null returning key_hash"
+    let old_key: Option<(String, String)> = sqlx::query_as(
+        "update api_keys set revoked_at = now() where id = $1 and organization_id = $2 and revoked_at is null returning key_hash, label"
     ).bind(old_id).bind(&org).fetch_optional(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not rotate API key".into()))?;
-    let Some(old_hash) = old_hash else {
+    let Some((old_hash, old_label)) = old_key else {
         return Err(ApiErr(StatusCode::NOT_FOUND, "active API key not found".into()));
     };
     let new_id = uuid::Uuid::new_v4();
     let key = format!("nc_test_{}", uuid::Uuid::new_v4().simple());
     let new_hash = hash(&key);
     let key_prefix = key[..16].to_string();
-    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, 'rotated key')")
-        .bind(new_id).bind(&org).bind(&new_hash).bind(&key_prefix).execute(&mut *tx).await
+    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, $5)")
+        .bind(new_id).bind(&org).bind(&new_hash).bind(&key_prefix).bind(&old_label).execute(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create replacement API key".into()))?;
     sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'api_key.rotated', 'api_key', $3, $4)")
         .bind(uuid::Uuid::new_v4()).bind(&org).bind(new_id.to_string())
