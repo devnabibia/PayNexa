@@ -458,3 +458,58 @@ async fn postgres_api_key_rate_limit_is_shared_and_resets_each_minute() {
         .unwrap();
     assert_eq!(stored_org, org);
 }
+
+
+#[tokio::test]
+async fn postgres_idempotency_unknown_outcomes_are_never_reclaimed() {
+    let Some(pool) = setup().await else {
+        eprintln!("DATABASE_URL is not configured; skipping PostgreSQL integration test");
+        return;
+    };
+    let org = create_org(&pool).await;
+    let key = format!("payment_{}", Uuid::new_v4().simple());
+    let request_hash = format!("request_hash_{}", Uuid::new_v4().simple());
+
+    sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state) values ($1, $2, $3, 'processing')")
+        .bind(&org)
+        .bind(&key)
+        .bind(&request_hash)
+        .execute(&pool)
+        .await
+        .expect("create first payment reservation");
+
+    let duplicate = sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state) values ($1, $2, $3, 'processing') on conflict (organization_id, idempotency_key) do nothing")
+        .bind(&org)
+        .bind(&key)
+        .bind(&request_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(duplicate.rows_affected(), 0, "a duplicate request must not reclaim an existing reservation");
+
+    sqlx::query("update idempotency_keys set state = 'unknown', created_at = now() - interval '10 minutes' where organization_id = $1 and idempotency_key = $2")
+        .bind(&org)
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let retry = sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state) values ($1, $2, $3, 'processing') on conflict (organization_id, idempotency_key) do nothing")
+        .bind(&org)
+        .bind(&key)
+        .bind(&request_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(retry.rows_affected(), 0, "unknown payment outcomes must never be reprocessed automatically");
+
+    let stored_state: String = sqlx::query_scalar(
+        "select state from idempotency_keys where organization_id = $1 and idempotency_key = $2"
+    )
+    .bind(&org)
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_state, "unknown");
+}
