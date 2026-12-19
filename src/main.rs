@@ -513,8 +513,8 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
                 if let Some((id, amount, paid)) = invoice {
                     invoice_id = Some(id);
                     let total = paid.saturating_add(payment.amount);
-                    reconciliation = if payment.amount == amount.saturating_sub(paid) { "matched" }
-                        else if payment.amount < amount.saturating_sub(paid) { "partial" } else { "overpaid" }.into();
+                    reconciliation = (if payment.amount == amount.saturating_sub(paid) { "matched" }
+                        else if payment.amount < amount.saturating_sub(paid) { "partial" } else { "overpaid" }).to_string();
                     let invoice_status = if total == amount { "paid" } else if total < amount { "partially_paid" } else { "overpaid" };
                     sqlx::query("update invoices set amount_paid_minor = $3, status = $4, updated_at = now() where id = $1 and organization_id = $2")
                         .bind(&invoice_id).bind(&org).bind(total).bind(invoice_status).execute(&mut *tx).await
