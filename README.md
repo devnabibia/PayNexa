@@ -21,7 +21,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - PostgreSQL outbox fan-out for payment events
 - Standalone webhook worker with signed delivery, DNS resolution/IP pinning, redirect blocking, timeouts, and exponential retries
 - Dashboard controls to enable, disable, delete endpoints, and rotate signing secrets
-- Tenant-scoped API key listing, creation, one-time rotation, and revocation; plaintext keys are hashed at rest
+- Tenant-scoped API key listing, creation, rotation, and revocation; keys are hashed at rest and can be restricted by permission scope
 - Optional PostgreSQL persistence
 
 ## Run locally
@@ -98,7 +98,7 @@ All monetary values are stored as integer minor units (for example, cents) rathe
 
 Before any live-money integration:
 - Replace prototype organization creation with an authenticated onboarding and approval process.
-- Add scoped API permissions and reliable last-used tracking; API key hashing, tenant-scoped listing, rotation, and revocation are implemented in the sandbox.
+- Add scoped API permissions and reliable last-used tracking; API key hashing, tenant-scoped listing, scoped permissions, rotation, revocation, and last-used tracking are implemented in the sandbox.
 - Enforce tenant ownership in every query; add PostgreSQL row-level security as defence in depth.
 - Complete database-transactional payment processing across provider execution, in-memory state, and compatibility writes. The typed PostgreSQL transaction now includes invoice reconciliation, provider attempts, balanced ledger postings, and idempotency response completion, but abandoned reservations, failure recovery, and concurrent payment behavior still need dedicated integration tests.
 - Never mark a payment successful based only on a client request. Confirm provider status using authenticated callbacks or provider-side status queries.
@@ -112,7 +112,7 @@ The ledger schema enforces balanced double-entry postings at transaction commit 
 
 ## Dashboard
 
-A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, reconciliation, and API-key creation, rotation, and revocation.
+A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, reconciliation, and API-key creation, scoped permissions, rotation, and revocation.
 
 ```bash
 cd dashboard
