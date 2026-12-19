@@ -599,7 +599,7 @@ async fn h_api_key_create(State(a): State<App>, h: HeaderMap, Json(b): Json<NewA
         .bind(id).bind(&org).bind(&key_hash).bind(&key_prefix).bind(label).bind(&scopes).execute(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create API key".into()))?;
     sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'api_key.created', 'api_key', $3, $4)")
-        .bind(uuid::Uuid::new_v4()).bind(&org).bind(id.to_string()).bind(json!({ "label": label }))
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(id.to_string()).bind(json!({ "label": label, "scopes": &scopes }))
         .execute(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit API key creation".into()))?;
     tx.commit().await
