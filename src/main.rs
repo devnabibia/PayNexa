@@ -501,10 +501,58 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
     if let Some(db) = &a.db {
         let body = serde_json::to_value(&payment).map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode payment".into()))?;
         let mut tx = db.begin().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start payment transaction".into()))?;
-        sqlx::query("insert into payments (id, organization_id, amount_minor, currency, reference, provider, status, reconciliation_status) values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (id) do nothing")
-            .bind(&payment.id).bind(&org).bind(payment.amount).bind(&payment.currency).bind(&payment.reference)
-            .bind(&payment.provider).bind(&payment.status).bind(format!("{:?}", payment.reconciliation).to_lowercase())
+        let mut invoice_id: Option<String> = None;
+        let mut reconciliation = "unmatched".to_string();
+
+        if payment.status == "succeeded" {
+            if let Some(reference) = payment.reference.as_deref() {
+                let invoice = sqlx::query_as::<_, (String, i64, i64)>(
+                    "select id, amount_minor, amount_paid_minor from invoices where organization_id = $1 and reference = $2 for update"
+                ).bind(&org).bind(reference).fetch_optional(&mut *tx).await
+                    .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not reconcile invoice".into()))?;
+                if let Some((id, amount, paid)) = invoice {
+                    invoice_id = Some(id);
+                    let total = paid.saturating_add(payment.amount);
+                    reconciliation = if payment.amount == amount.saturating_sub(paid) { "matched" }
+                        else if payment.amount < amount.saturating_sub(paid) { "partial" } else { "overpaid" }.into();
+                    let invoice_status = if total == amount { "paid" } else if total < amount { "partially_paid" } else { "overpaid" };
+                    sqlx::query("update invoices set amount_paid_minor = $3, status = $4, updated_at = now() where id = $1 and organization_id = $2")
+                        .bind(&invoice_id).bind(&org).bind(total).bind(invoice_status).execute(&mut *tx).await
+                        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update invoice balance".into()))?;
+                }
+            }
+        }
+
+        sqlx::query("insert into payments (id, organization_id, invoice_id, amount_minor, currency, reference, provider, provider_reference, status, reconciliation_status) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")
+            .bind(&payment.id).bind(&org).bind(&invoice_id).bind(payment.amount).bind(&payment.currency)
+            .bind(&payment.reference).bind(&payment.provider)
+            .bind(payment.attempts.iter().find(|attempt| attempt.ok).map(|attempt| attempt.message.as_str()))
+            .bind(&payment.status).bind(&reconciliation)
             .execute(&mut *tx).await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist payment".into()))?;
+
+        for attempt in &payment.attempts {
+            sqlx::query("insert into payment_attempts (id, payment_id, organization_id, provider, status, provider_reference, failure_message) values ($1, $2, $3, $4, $5, $6, $7)")
+                .bind(uuid::Uuid::new_v4()).bind(&payment.id).bind(&org).bind(&attempt.provider)
+                .bind(if attempt.ok { "succeeded" } else { "failed" })
+                .bind(if attempt.ok { Some(attempt.message.as_str()) } else { None })
+                .bind(if attempt.ok { None } else { Some(attempt.message.as_str()) })
+                .execute(&mut *tx).await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist provider attempt".into()))?;
+        }
+
+        // Record a balanced clearing/payable journal for successful sandbox charges.
+        if payment.status == "succeeded" {
+            let journal_id = uuid::Uuid::new_v4();
+            sqlx::query("insert into ledger_transactions (id, organization_id, payment_id, description) values ($1, $2, $3, $4)")
+                .bind(journal_id).bind(&org).bind(&payment.id).bind("Sandbox payment received")
+                .execute(&mut *tx).await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create ledger journal".into()))?;
+            for (account, direction) in [("provider_clearing", "debit"), ("merchant_payable", "credit")] {
+                sqlx::query("insert into ledger_entries (id, transaction_id, organization_id, account_code, direction, amount_minor, currency) values ($1, $2, $3, $4, $5, $6, $7)")
+                    .bind(uuid::Uuid::new_v4()).bind(journal_id).bind(&org).bind(account).bind(direction)
+                    .bind(payment.amount).bind(&payment.currency).execute(&mut *tx).await
+                    .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not post balanced ledger entries".into()))?;
+            }
+        }
+
         if let Some(key) = &idem {
             sqlx::query("update idempotency_keys set payment_id = $3, response_status = 201, response_body = $4 where organization_id = $1 and idempotency_key = $2")
                 .bind(&org).bind(key).bind(&payment.id).bind(&body).execute(&mut *tx).await
