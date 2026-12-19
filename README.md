@@ -12,7 +12,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Invite-token gated organisation creation for PostgreSQL-backed deployments
 - Provider selection and sandbox failover
 - Payment and invoice endpoints
-- Tenant-scoped PostgreSQL idempotency reservations with payload mismatch detection, completed-response replay, and an explicit unknown-outcome state that prevents automatic duplicate provider attempts
+- Tenant-scoped PostgreSQL idempotency reservations (mandatory for database-backed payment requests) with payload mismatch detection, completed-response replay, and an explicit unknown-outcome state that prevents automatic duplicate provider attempts
 - Exact-origin CORS allowlisting through `CORS_ALLOWED_ORIGINS` (disabled by default)
 - Basic invoice reconciliation
 - HMAC-SHA256 event signatures
