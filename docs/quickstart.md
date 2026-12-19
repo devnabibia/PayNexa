@@ -131,6 +131,7 @@ curl -X POST http://localhost:8080/v1/payments \
 - `GET /v1/payments/{id}` — retrieve one payment
 - `GET /v1/reconciliation` — database-backed reconciliation counts, provider performance, and payments requiring review (including currency exceptions)
 - `POST /v1/reconciliation/run` — re-check previously unmatched payments and persist invoice/payment updates. On PostgreSQL, the run locks affected rows and commits invoice balances, payment statuses, audit records, and signed reconciliation webhook events together. Currency mismatches are flagged as exceptions for manual review.
+- `POST /v1/reconciliation/{id}/match` — manually link an unmatched or currency-exception payment to an organisation-owned invoice using `{"invoice_reference":"INV-1001"}`. The payment must have succeeded and the invoice currency must match. The invoice balance, payment state, signed webhook event, and audit record are committed together.
 - `GET /v1/events` — read generated event records and signatures
 
 All these endpoints require the bearer API key.
