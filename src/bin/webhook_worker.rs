@@ -123,7 +123,7 @@ async fn claim_batch(pool: &PgPool) -> Result<Vec<DeliveryJob>, sqlx::Error> {
          join webhook_events ev on ev.id = d.event_id and ev.organization_id = d.organization_id \
          where e.enabled = true and ((d.status in ('pending','retrying') and d.next_attempt_at <= now()) \
          or (d.status = 'delivering' and d.locked_at < now() - interval '5 minutes')) \
-         order by d.next_attempt_at, d.created_at for update of d skip locked limit 10"
+         order by d.next_attempt_at, d.created_at limit 10 for update of d skip locked"
     ).fetch_all(&mut *tx).await?;
 
     for job in &jobs {
