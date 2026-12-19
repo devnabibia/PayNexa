@@ -1334,7 +1334,7 @@ fn router(app: App) -> Router {
         .layer(CorsLayer::new()
             .allow_origin(allowed_origins)
             .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, HeaderName::from_static("idempotency-key")]))
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, HeaderName::from_static("idempotency-key"), HeaderName::from_static("x-paynexa-signup-token")]))
         .with_state(app)
 }
 
