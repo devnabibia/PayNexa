@@ -229,6 +229,29 @@ paths:
       description: PostgreSQL-backed runs lock eligible payments and invoices, update invoice balances and payment reconciliation status in one transaction, and record signed webhook events plus audit entries. Currency mismatches are marked as exceptions for manual review.
       responses:
         '200': { description: Number of payments rechecked and persisted }
+  /v1/reconciliation/{id}/match:
+    post:
+      summary: Manually match a successful payment to an invoice
+      description: Resolves an unmatched or currency-exception payment by linking it to an organisation-owned invoice with a matching currency. Invoice balance, payment status, signed webhook event, and audit record are committed together.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invoice_reference]
+              properties:
+                invoice_reference: { type: string, minLength: 1, maxLength: 120 }
+      responses:
+        '200': { description: Payment manually reconciled }
+        '404': { description: Payment or invoice not found for this organisation }
+        '409': { description: Currency mismatch, void invoice, or payment not eligible for matching }
+        '503': { description: PostgreSQL or signing secret unavailable }
   /v1/events:
     get:
       summary: List generated signed event records
