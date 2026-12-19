@@ -1736,6 +1736,70 @@ mod tests {
             .bind(&org_one).bind(&org_two).execute(&db).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn postgres_reconciliation_run_updates_typed_financial_records() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let db = PgPoolOptions::new().max_connections(1).connect(&database_url).await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+
+        let org = format!("recon-test-{}", uuid::Uuid::new_v4());
+        let invoice_id = format!("inv-recon-{}", uuid::Uuid::new_v4());
+        let payment_one = format!("pay-recon-{}", uuid::Uuid::new_v4());
+        let payment_two = format!("pay-recon-{}", uuid::Uuid::new_v4());
+        let reference = format!("LATE-INV-{}", uuid::Uuid::new_v4());
+
+        sqlx::query("insert into organizations (id, name) values ($1, 'Reconciliation test tenant')")
+            .bind(&org).execute(&db).await.unwrap();
+        sqlx::query("insert into payments (id, organization_id, amount_minor, currency, reference, provider, status, reconciliation_status) values ($1, $2, 300, 'KES', $3, 'mpesa', 'succeeded', 'unmatched'), ($4, $5, 700, 'KES', $6, 'airtel', 'succeeded', 'unmatched')")
+            .bind(&payment_one).bind(&org).bind(&reference)
+            .bind(&payment_two).bind(&org).bind(&reference)
+            .execute(&db).await.unwrap();
+        sqlx::query("insert into invoices (id, organization_id, reference, amount_minor, amount_paid_minor, currency, status) values ($1, $2, $3, 1000, 0, 'KES', 'open')")
+            .bind(&invoice_id).bind(&org).bind(&reference)
+            .execute(&db).await.unwrap();
+
+        let token = "nc_test_reconciliation_run";
+        let signing_secret = "reconciliation-test-secret";
+        let mut store = Store::default();
+        store.keys.insert(hash(token), org.clone());
+        store.orgs.insert(org.clone(), Org { name: "Reconciliation test tenant".into(), secret: signing_secret.into() });
+        let app = App { store: Arc::new(Mutex::new(store)), db: Some(db.clone()) };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+
+        let (status, Json(body)) = h_recon_run(State(app.clone()), headers.clone()).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["reconciled"], 2);
+
+        let invoice: (i64, String) = sqlx::query_as("select amount_paid_minor, status from invoices where id = $1 and organization_id = $2")
+            .bind(&invoice_id).bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(invoice, (1000, "paid".to_string()));
+
+        let states: Vec<String> = sqlx::query_scalar("select reconciliation_status from payments where organization_id = $1 order by id")
+            .bind(&org).fetch_all(&db).await.unwrap();
+        assert_eq!(states.iter().filter(|state| *state == "partial").count(), 1);
+        assert_eq!(states.iter().filter(|state| *state == "matched").count(), 1);
+
+        let events: i64 = sqlx::query_scalar("select count(*) from webhook_events where organization_id = $1 and event_type = 'payment.reconciled'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(events, 2);
+        let audits: i64 = sqlx::query_scalar("select count(*) from audit_logs where organization_id = $1 and action = 'payment.reconciled'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(audits, 2);
+
+        let (_, Json(summary)) = h_recon(State(app.clone()), headers.clone()).await.unwrap();
+        assert_eq!(summary["matched"], 1);
+        assert_eq!(summary["partial"], 1);
+        let (second_status, Json(second_body)) = h_recon_run(State(app.clone()), headers.clone()).await.unwrap();
+        assert_eq!(second_status, StatusCode::OK);
+        assert_eq!(second_body["reconciled"], 0);
+
+        sqlx::query("delete from organizations where id = $1")
+            .bind(&org).execute(&db).await.unwrap();
+    }
+
     #[test]
     fn webhook_url_requires_public_https_destination() {
         assert!(valid_webhook_url("http://example.com/hook").is_err());
