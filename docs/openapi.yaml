@@ -35,6 +35,52 @@ paths:
       responses:
         '201':
           description: Organisation and one-time credentials created
+  /v1/api-keys:
+    get:
+      summary: List this organisation's API keys without exposing plaintext credentials
+      responses:
+        '200': { description: Tenant-scoped key metadata; the current key is identified in the response }
+        '503': { description: PostgreSQL is required for key management }
+    post:
+      summary: Create an additional API key
+      description: The plaintext API key is returned only once. Only its hash and display prefix are stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label: { type: string, maxLength: 80 }
+      responses:
+        '201': { description: API key created and returned once }
+        '400': { description: Invalid key label }
+        '503': { description: PostgreSQL is required for key management }
+  /v1/api-keys/{id}/rotate:
+    post:
+      summary: Rotate an API key
+      description: Revokes the selected active key and issues a replacement in one database transaction. The replacement secret is returned once.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Replacement key returned once; previous key is revoked }
+        '404': { description: Active key not found for this organisation }
+        '503': { description: PostgreSQL is required for key management }
+  /v1/api-keys/{id}:
+    delete:
+      summary: Revoke an API key
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: API key revoked }
+        '404': { description: Active key not found for this organisation }
+        '503': { description: PostgreSQL is required for key management }
   /v1/providers:
     get:
       summary: List provider adapter health
