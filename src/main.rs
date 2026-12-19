@@ -565,7 +565,7 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
     // shared in-memory state until the typed PostgreSQL transaction commits.
     let mut staged = a.lock().clone();
     let result = pay(&mut staged, &org, b, idem.clone());
-    let payment = match result {
+    let mut payment = match result {
         Ok(payment) => payment,
         Err(error) => {
             if let (Some(db), Some(key)) = (&a.db, &idem) {
@@ -579,8 +579,8 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
     if let Some(db) = &a.db {
         // Keep reservation cleanup outside the transaction closure so every
         // persistence error (including early validation returns) releases it.
+        let mut persisted_invoice: Option<(String, i64, String)> = None;
         let persistence_result: Result<(), ApiErr> = async {
-        let body = serde_json::to_value(&payment).map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode payment".into()))?;
         let mut tx = db.begin().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start payment transaction".into()))?;
         let mut invoice_id: Option<String> = None;
         let mut reconciliation = "unmatched".to_string();
@@ -595,10 +595,18 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
                     if currency.trim() != payment.currency {
                         return Err(ApiErr(StatusCode::CONFLICT, "payment currency does not match invoice currency".into()));
                     }
-                    invoice_id = Some(id);
+                    invoice_id = Some(id.clone());
                     let total = paid.saturating_add(payment.amount);
                     reconciliation = (if payment.amount == amount.saturating_sub(paid) { "matched" }
                         else if payment.amount < amount.saturating_sub(paid) { "partial" } else { "overpaid" }).to_string();
+                    payment.invoice = Some(reference.to_string());
+                    payment.reconciliation = match reconciliation.as_str() {
+                        "matched" => Recon::Matched,
+                        "partial" => Recon::Partial,
+                        "overpaid" => Recon::Overpaid,
+                        _ => Recon::Unmatched,
+                    };
+                    persisted_invoice = Some((id, total, if total == amount { "paid" } else if total < amount { "partially_paid" } else { "overpaid" }.to_string()));
                     let invoice_status = if total == amount { "paid" } else if total < amount { "partially_paid" } else { "overpaid" };
                     sqlx::query("update invoices set amount_paid_minor = $3, status = $4, updated_at = now() where id = $1 and organization_id = $2")
                         .bind(&invoice_id).bind(&org).bind(total).bind(invoice_status).execute(&mut *tx).await
@@ -637,6 +645,7 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
             }
         }
 
+        let body = serde_json::to_value(&payment).map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode payment".into()))?;
         if let Some(key) = &idem {
             sqlx::query("update idempotency_keys set payment_id = $3, response_status = 201, response_body = $4 where organization_id = $1 and idempotency_key = $2")
                 .bind(&org).bind(key).bind(&payment.id).bind(&body).execute(&mut *tx).await
@@ -652,6 +661,25 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
                     .bind(&org).bind(key).execute(db).await;
             }
             return Err(error);
+        }
+        if let Some((invoice_id, total, status)) = persisted_invoice {
+            if let Some(invoice) = staged.invoices.iter_mut().find(|invoice| invoice.id == invoice_id) {
+                invoice.paid = total;
+                invoice.status = match status.as_str() {
+                    "paid" => InvStatus::Paid,
+                    "partially_paid" => InvStatus::PartiallyPaid,
+                    "overpaid" => InvStatus::Overpaid,
+                    _ => InvStatus::Open,
+                };
+            }
+            // Keep the staged reconciliation event aligned with the database-locked result.
+            if let Some(event) = staged.events.iter_mut().rev().find(|event| event.r#type == "payment.reconciled" && event.body.contains(&payment.id)) {
+                let body = json!({ "type": "payment.reconciled", "created_at": now(), "data": { "id": payment.id, "reconciliation": payment.reconciliation, "invoice": payment.invoice } }).to_string();
+                event.body = body.clone();
+                if let Some(org_record) = staged.orgs.get(&org) {
+                    event.signature = sign(&org_record.secret, &body);
+                }
+            }
         }
     }
 
