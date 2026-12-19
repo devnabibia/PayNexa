@@ -173,8 +173,10 @@ paths:
                     prefer: { type: array, items: { type: string, enum: [mpesa, airtel, card] } }
                     failover: { type: boolean, default: true }
       responses:
-        '201': { description: Payment attempt result }
+        '201': { description: Payment attempt result; repeated completed requests replay the stored response }
         '400': { description: Validation error }
+        '409': { description: Duplicate request is processing, key payload mismatch, or provider outcome is unknown; an unknown outcome is not automatically retried }
+        '429': { description: API key rate limit exceeded; see Retry-After header }
   /v1/payments/{id}:
     get:
       summary: Retrieve payment
