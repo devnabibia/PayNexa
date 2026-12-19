@@ -477,6 +477,86 @@ async fn h_org(State(a): State<App>, Json(b): Json<NewOrg>) -> Out {
 struct NewApiKey {
     #[serde(default)]
     label: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+const API_SCOPES: &[&str] = &[
+    "api_keys:read", "api_keys:write",
+    "payments:read", "payments:write",
+    "invoices:read", "invoices:write",
+    "providers:read", "providers:write",
+    "reconciliation:read", "reconciliation:write",
+    "events:read",
+    "webhooks:read", "webhooks:write",
+];
+
+fn normalise_scopes(requested: &[String]) -> Result<Vec<String>, ApiErr> {
+    if requested.is_empty() {
+        return Ok(vec!["*".into()]);
+    }
+    let mut scopes = Vec::with_capacity(requested.len());
+    for value in requested {
+        let scope = value.trim();
+        if scope != "*" && !API_SCOPES.contains(&scope) {
+            return Err(bad("unknown API key scope"));
+        }
+        if scopes.iter().any(|existing| existing == scope) {
+            return Err(bad("duplicate API key scope"));
+        }
+        scopes.push(scope.to_string());
+    }
+    if scopes.contains(&"*".to_string()) && scopes.len() != 1 {
+        return Err(bad("wildcard scope cannot be combined with other scopes"));
+    }
+    Ok(scopes)
+}
+
+fn required_scope(method: &Method, path: &str) -> Option<&'static str> {
+    if path == "/v1/api-keys" || path.starts_with("/v1/api-keys/") {
+        return Some(if method == Method::GET { "api_keys:read" } else { "api_keys:write" });
+    }
+    if path == "/v1/payments" || path.starts_with("/v1/payments/") {
+        return match *method {
+            Method::GET => Some("payments:read"),
+            Method::POST => Some("payments:write"),
+            _ => None,
+        };
+    }
+    if path == "/v1/invoices" {
+        return match *method {
+            Method::GET => Some("invoices:read"),
+            Method::POST => Some("invoices:write"),
+            _ => None,
+        };
+    }
+    if path == "/v1/providers" && method == Method::GET {
+        return Some("providers:read");
+    }
+    if path.starts_with("/v1/providers/") && method == Method::POST {
+        return Some("providers:write");
+    }
+    if path == "/v1/reconciliation/run" && method == Method::POST {
+        return Some("reconciliation:write");
+    }
+    if path == "/v1/reconciliation" && method == Method::GET {
+        return Some("reconciliation:read");
+    }
+    if path == "/v1/events" && method == Method::GET {
+        return Some("events:read");
+    }
+    if path.starts_with("/v1/webhooks") {
+        return match *method {
+            Method::GET => Some("webhooks:read"),
+            Method::POST | Method::PATCH | Method::DELETE => Some("webhooks:write"),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn scope_allows(scopes: &[String], required: Option<&str>) -> bool {
+    required.is_none_or(|needed| scopes.iter().any(|scope| scope == "*" || scope == needed))
 }
 
 async fn h_api_keys(State(a): State<App>, h: HeaderMap) -> Out {
@@ -487,7 +567,7 @@ async fn h_api_keys(State(a): State<App>, h: HeaderMap) -> Out {
         .map(hash);
     let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "API key management requires PostgreSQL".into()))?;
     let mut rows: Vec<Value> = sqlx::query_scalar(
-        "select jsonb_build_object('id', id, 'label', label, 'key_prefix', key_prefix, 'created_at', created_at, 'last_used_at', last_used_at, 'revoked_at', revoked_at, 'key_hash', key_hash) from api_keys where organization_id = $1 order by created_at desc"
+        "select jsonb_build_object('id', id, 'label', label, 'key_prefix', key_prefix, 'created_at', created_at, 'last_used_at', last_used_at, 'revoked_at', revoked_at, 'scopes', scopes, 'key_hash', key_hash) from api_keys where organization_id = $1 order by created_at desc"
     ).bind(&org).fetch_all(db).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load API keys".into()))?;
     for row in &mut rows {
@@ -507,6 +587,7 @@ async fn h_api_key_create(State(a): State<App>, h: HeaderMap, Json(b): Json<NewA
     if label.len() > 80 {
         return Err(bad("API key label must be 80 characters or fewer"));
     }
+    let scopes = normalise_scopes(&b.scopes)?;
     let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "API key management requires PostgreSQL".into()))?;
     let id = uuid::Uuid::new_v4();
     let key = format!("nc_test_{}", uuid::Uuid::new_v4().simple());
@@ -514,8 +595,8 @@ async fn h_api_key_create(State(a): State<App>, h: HeaderMap, Json(b): Json<NewA
     let key_prefix = key[..16].to_string();
     let mut tx = db.begin().await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
-    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, $5)")
-        .bind(id).bind(&org).bind(&key_hash).bind(&key_prefix).bind(label).execute(&mut *tx).await
+    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label, scopes) values ($1, $2, $3, $4, $5, $6)")
+        .bind(id).bind(&org).bind(&key_hash).bind(&key_prefix).bind(label).bind(&scopes).execute(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create API key".into()))?;
     sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'api_key.created', 'api_key', $3, $4)")
         .bind(uuid::Uuid::new_v4()).bind(&org).bind(id.to_string()).bind(json!({ "label": label }))
@@ -544,19 +625,19 @@ async fn h_api_key_rotate(
     let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "API key management requires PostgreSQL".into()))?;
     let mut tx = db.begin().await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
-    let old_key: Option<(String, String)> = sqlx::query_as(
-        "update api_keys set revoked_at = now() where id = $1 and organization_id = $2 and revoked_at is null returning key_hash, label"
+    let old_key: Option<(String, String, Vec<String>)> = sqlx::query_as(
+        "update api_keys set revoked_at = now() where id = $1 and organization_id = $2 and revoked_at is null returning key_hash, label, scopes"
     ).bind(old_id).bind(&org).fetch_optional(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not rotate API key".into()))?;
-    let Some((old_hash, old_label)) = old_key else {
+    let Some((old_hash, old_label, old_scopes)) = old_key else {
         return Err(ApiErr(StatusCode::NOT_FOUND, "active API key not found".into()));
     };
     let new_id = uuid::Uuid::new_v4();
     let key = format!("nc_test_{}", uuid::Uuid::new_v4().simple());
     let new_hash = hash(&key);
     let key_prefix = key[..16].to_string();
-    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, $5)")
-        .bind(new_id).bind(&org).bind(&new_hash).bind(&key_prefix).bind(&old_label).execute(&mut *tx).await
+    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label, scopes) values ($1, $2, $3, $4, $5, $6)")
+        .bind(new_id).bind(&org).bind(&new_hash).bind(&key_prefix).bind(&old_label).bind(&old_scopes).execute(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create replacement API key".into()))?;
     sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'api_key.rotated', 'api_key', $3, $4)")
         .bind(uuid::Uuid::new_v4()).bind(&org).bind(new_id.to_string())
@@ -574,7 +655,7 @@ async fn h_api_key_rotate(
     a.flush().await;
     ok(StatusCode::OK, json!({
         "id": new_id.to_string(), "replaced_id": old_id.to_string(),
-        "key_prefix": key_prefix, "api_key": key,
+        "key_prefix": key_prefix, "scopes": old_scopes, "api_key": key,
         "note": "the old API key has been revoked; copy the replacement key now"
     }))
 }
@@ -1084,18 +1165,21 @@ async fn db_api_key_guard(
         return ApiErr(StatusCode::UNAUTHORIZED, "missing bearer API key".into()).into_response();
     };
     let key_hash = hash(token);
-    let org: Option<String> = match sqlx::query_scalar(
-        "select organization_id from api_keys where key_hash = $1 and revoked_at is null"
+    let key_record: Option<(String, Vec<String>)> = match sqlx::query_as(
+        "select organization_id, scopes from api_keys where key_hash = $1 and revoked_at is null"
     ).bind(&key_hash).fetch_optional(db).await {
-        Ok(org) => org,
+        Ok(record) => record,
         Err(error) => {
             eprintln!("API key lookup failed: {error}");
             return ApiErr(StatusCode::SERVICE_UNAVAILABLE, "authentication store unavailable".into()).into_response();
         }
     };
-    let Some(org) = org else {
+    let Some((org, scopes)) = key_record else {
         return ApiErr(StatusCode::UNAUTHORIZED, "invalid or revoked API key".into()).into_response();
     };
+    if !scope_allows(&scopes, required_scope(req.method(), path)) {
+        return ApiErr(StatusCode::FORBIDDEN, "API key does not have permission for this operation".into()).into_response();
+    }
 
     // Keep last-used metadata useful without writing on every API request.
     if let Err(error) = sqlx::query(
@@ -1176,6 +1260,30 @@ mod tests {
     }
     fn invoice(s: &mut Store, org: &str, r: &str, amt: i64) {
         s.invoices.push(Invoice { id: uid("inv"), org: org.into(), reference: r.into(), customer: String::new(), amount: amt, paid: 0, status: InvStatus::Open });
+    }
+
+    #[test]
+    fn api_key_scopes_follow_http_method_and_route() {
+        assert_eq!(required_scope(&Method::GET, "/v1/payments"), Some("payments:read"));
+        assert_eq!(required_scope(&Method::POST, "/v1/payments"), Some("payments:write"));
+        assert_eq!(required_scope(&Method::POST, "/v1/api-keys/abc/rotate"), Some("api_keys:write"));
+        assert_eq!(required_scope(&Method::GET, "/v1/webhooks/abc/deliveries"), Some("webhooks:read"));
+        assert_eq!(required_scope(&Method::DELETE, "/v1/webhooks/abc"), Some("webhooks:write"));
+
+        let read_only = vec!["payments:read".to_string()];
+        assert!(scope_allows(&read_only, Some("payments:read")));
+        assert!(!scope_allows(&read_only, Some("payments:write")));
+        assert!(scope_allows(&["*".to_string()], Some("webhooks:write")));
+        assert!(scope_allows(&read_only, None));
+    }
+
+    #[test]
+    fn api_key_scope_validation_rejects_unknown_or_conflicting_scopes() {
+        assert!(normalise_scopes(&["payments:read".into()]).is_ok());
+        assert_eq!(normalise_scopes(&[]).unwrap(), vec!["*".to_string()]);
+        assert!(normalise_scopes(&["unknown:scope".into()]).is_err());
+        assert!(normalise_scopes(&["*".into(), "payments:read".into()]).is_err());
+        assert!(normalise_scopes(&["payments:read".into(), "payments:read".into()]).is_err());
     }
 
     #[test]
