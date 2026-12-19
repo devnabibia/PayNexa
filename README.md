@@ -20,6 +20,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Initial HTTPS destination checks rejecting local/private literal addresses
 - PostgreSQL outbox fan-out for payment events
 - Standalone webhook worker with signed delivery, DNS resolution/IP pinning, redirect blocking, timeouts, and exponential retries
+- Dashboard controls to enable, disable, and delete webhook endpoints
 - Optional PostgreSQL persistence
 
 ## Run locally
@@ -60,7 +61,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 
 1. Replace generic JSON-record persistence with typed relational tables and database-enforced tenant isolation.
 2. Make payment creation and idempotency atomic under concurrent requests.
-3. Complete durable webhook delivery, DNS-pinned SSRF protection, retries, signing verification examples, and delivery logs. Endpoint registration and encrypted secret storage are implemented; payment-event fan-out and a standalone HTTP delivery worker are implemented; deployment wiring, endpoint ownership verification, and receiver-side replay protection remain.
+3. Complete webhook production hardening: endpoint ownership verification, receiver-side replay protection, operational delivery logs, and a managed worker deployment. Endpoint registration, encrypted secret storage, transactional payment-event fan-out, DNS-pinned SSRF checks, signed delivery, and bounded retries are implemented in code.
 4. Add provider adapter interfaces with explicit sandbox/live modes and secure credential storage.
 5. Add settlement imports, reconciliation rules, exception workflows, and audit trails.
 6. Add a developer dashboard, organization management, API-key rotation, and usage analytics.
@@ -76,7 +77,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 ## Deployment
 
-A Render Blueprint and Dockerfile are included. Configure secrets in the hosting dashboard; never commit `.env` files, provider credentials, API keys, or webhook secrets.
+A Render Blueprint and Dockerfile are included. The Blueprint provisions the API and dashboard; the standalone webhook worker is intentionally not provisioned automatically because Render background workers require a paid compute plan. To run it, create a Background Worker from the same repository and branch, use the Dockerfile, set its Docker command to `/usr/local/bin/webhook_worker`, and provide the exact same `DATABASE_URL` and `WEBHOOK_ENCRYPTION_KEY` as the API. Configure secrets in the hosting dashboard; never commit `.env` files, provider credentials, API keys, or webhook secrets.
 
 Built by **Nabibia Systems**.
 
@@ -87,7 +88,7 @@ Migration `0002_typed_financial_schema.sql` introduces the next-stage relational
 
 All monetary values are stored as integer minor units (for example, cents) rather than floating-point numbers. Tenant-owned records carry an organization identifier, and key business references are unique within an organization. Provider credentials are represented as ciphertext bytes; the application must encrypt them with a managed key before live provider credentials are stored.
 
-**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service now rebuilds its in-memory read model from the typed organisation, key, invoice, payment, attempt, and idempotency tables, while still loading compatibility-only state from the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Webhook delivery is still not implemented. Migration `0005_webhook_outbox.sql` adds tenant-scoped HTTPS endpoint records and deduplicated per-endpoint delivery jobs, but endpoint registration/list APIs and AES-256-GCM secret encryption are implemented. URL checks reject non-HTTPS destinations, credential-bearing URLs, local hostnames, and private literal IP addresses; DNS resolution/pinning, redirect-safe delivery, event fan-out, endpoint verification and replay protection remain outstanding. PostgreSQL integration tests verify balanced journals and reject updates/deletions of committed ledger headers and entries; full restart, failure-injection, and concurrent-payment tests remain required.
+**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service rebuilds its in-memory read model from typed tables while retaining compatibility-only state in the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, webhook event/outbox insertion, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Migration `0005_webhook_outbox.sql` adds tenant-scoped HTTPS endpoints and deduplicated delivery jobs. Endpoint registration, AES-256-GCM secret encryption, payment-event fan-out, DNS resolution/IP pinning, redirect blocking, signed HTTP delivery, bounded retries, and dashboard lifecycle controls are implemented. Endpoint ownership verification, receiver-side replay protection, and production worker deployment remain outstanding. PostgreSQL integration tests verify ledger invariants, immutability, tenant-scoped webhook records, and queue row-locking semantics; full restart, failure-injection, and concurrent-payment tests remain required.
 
 ## Security and production-readiness gates
 
@@ -98,7 +99,7 @@ Before any live-money integration:
 - Complete database-transactional payment processing across provider execution, in-memory state, and compatibility writes. The typed PostgreSQL transaction now includes invoice reconciliation, provider attempts, balanced ledger postings, and idempotency response completion, but abandoned reservations, failure recovery, and concurrent payment behavior still need dedicated integration tests.
 - Never mark a payment successful based only on a client request. Confirm provider status using authenticated callbacks or provider-side status queries.
 - Encrypt provider secrets using a managed KMS or equivalent; never log credentials or sensitive payment data.
-- Add webhook destination verification, SSRF protections, bounded retries with backoff, delivery timeouts, and replay protection.
+- Complete webhook endpoint ownership verification, receiver-side replay protection, and operational alerting. Worker-side SSRF protection, bounded retries, signing, and delivery timeouts are implemented.
 - Add audit trails, rate limits, request limits, monitoring, backups, restore tests, and incident procedures.
 - Complete provider, legal, security, and regulatory reviews for each operating market.
 
@@ -118,15 +119,9 @@ npm run dev
 
 The dashboard defaults to `http://localhost:8080` for the API. Set `VITE_API_URL` to override it. See [the integration quickstart](docs/quickstart.md) and [OpenAPI contract](docs/openapi.yaml).
 
-The dashboard is an early sandbox console. Webhook endpoint management and the delivery worker are implemented in code; the worker must be run as a separate process. Production-grade key management and real payment-provider connections are not yet implemented.
+The dashboard is an early sandbox console. Webhook endpoint management is available in the Webhooks page. The worker must be run as a separate process with the same database and encryption key as the API. Production-grade key management and real payment-provider connections are not yet implemented.
 
 
 ### PostgreSQL integration checks
 
-The Rust CI job runs against PostgreSQL 16. The integration test in
-`tests/postgres_ledger.rs` applies the real migrations and verifies that the
-database rejects empty journals and unbalanced debit/credit totals, accepts
-balanced entries across multiple currencies, and prevents updates or deletions
-of committed ledger records. Corrections must be represented by compensating
-journals. These checks do not replace end-to-end payment, restart-recovery, or
-concurrency testing.
+The Rust CI job runs against PostgreSQL 16. The integration tests apply the real migrations and verify ledger balancing and immutability, tenant-scoped webhook records and duplicate prevention, and that concurrent workers skip rows already locked by another worker. These checks do not replace end-to-end payment, restart-recovery, delivery-to-a-real-endpoint, or concurrent-payment testing.
