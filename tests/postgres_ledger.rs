@@ -314,3 +314,66 @@ async fn postgres_webhook_worker_claim_query_uses_skip_locked_queue_semantics() 
     second.rollback().await.unwrap();
     first.rollback().await.unwrap();
 }
+
+
+#[tokio::test]
+async fn postgres_api_keys_are_tenant_scoped_and_revocable() {
+    let Some(pool) = setup().await else {
+        eprintln!("DATABASE_URL is not configured; skipping PostgreSQL integration test");
+        return;
+    };
+    let org = create_org(&pool).await;
+    let other_org = create_org(&pool).await;
+    let key_id = Uuid::new_v4();
+    let key_hash = format!("test_key_hash_{}", Uuid::new_v4().simple());
+    let key_prefix = "nc_test_ab12cd34";
+
+    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, 'integration test')")
+        .bind(key_id)
+        .bind(&org)
+        .bind(&key_hash)
+        .bind(key_prefix)
+        .execute(&pool)
+        .await
+        .expect("create test API key");
+
+    let visible_to_owner: bool = sqlx::query_scalar(
+        "select exists(select 1 from api_keys where id = $1 and organization_id = $2 and revoked_at is null)"
+    )
+    .bind(key_id)
+    .bind(&org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(visible_to_owner, "owner should see its active key");
+
+    let cross_tenant_revoke: Option<String> = sqlx::query_scalar(
+        "update api_keys set revoked_at = now() where id = $1 and organization_id = $2 and revoked_at is null returning key_hash"
+    )
+    .bind(key_id)
+    .bind(&other_org)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(cross_tenant_revoke.is_none(), "another tenant must not revoke this key");
+
+    let revoked_hash: Option<String> = sqlx::query_scalar(
+        "update api_keys set revoked_at = now() where id = $1 and organization_id = $2 and revoked_at is null returning key_hash"
+    )
+    .bind(key_id)
+    .bind(&org)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(revoked_hash.as_deref(), Some(key_hash.as_str()));
+
+    let still_active: bool = sqlx::query_scalar(
+        "select exists(select 1 from api_keys where id = $1 and organization_id = $2 and revoked_at is null)"
+    )
+    .bind(key_id)
+    .bind(&org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!still_active, "revoked API key must no longer be active");
+}
