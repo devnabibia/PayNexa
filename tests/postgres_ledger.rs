@@ -8,7 +8,10 @@ async fn setup() -> Option<PgPool> {
         .connect(&url)
         .await
         .expect("connect to PostgreSQL test database");
-    sqlx::migrate!().run(&pool).await.expect("apply PayNexa migrations");
+    sqlx::migrate!()
+        .run(&pool)
+        .await
+        .expect("apply PayNexa migrations");
     Some(pool)
 }
 
@@ -39,7 +42,10 @@ async fn postgres_enforces_nonempty_balanced_ledger_per_currency() {
         .execute(&mut *empty)
         .await
         .unwrap();
-    assert!(empty.commit().await.is_err(), "empty journal unexpectedly committed");
+    assert!(
+        empty.commit().await.is_err(),
+        "empty journal unexpectedly committed"
+    );
 
     // Debit and credit totals must balance independently for each currency.
     let unbalanced_id = Uuid::new_v4();
@@ -61,7 +67,10 @@ async fn postgres_enforces_nonempty_balanced_ledger_per_currency() {
             .await
             .unwrap();
     }
-    assert!(unbalanced.commit().await.is_err(), "unbalanced journal unexpectedly committed");
+    assert!(
+        unbalanced.commit().await.is_err(),
+        "unbalanced journal unexpectedly committed"
+    );
 
     // A balanced multi-currency journal should commit successfully.
     let balanced_id = Uuid::new_v4();
@@ -89,11 +98,12 @@ async fn postgres_enforces_nonempty_balanced_ledger_per_currency() {
             .await
             .unwrap();
     }
-    balanced.commit().await.expect("balanced journal should commit");
-
-    sqlx::query("delete from organizations where id = $1")
-        .bind(&org)
-        .execute(&pool)
+    balanced
+        .commit()
         .await
-        .expect("clean up test organization");
+        .expect("balanced journal should commit");
+
+    // GitHub Actions provisions a fresh disposable PostgreSQL instance per run.
+    // Leave successful rows in place so DELETE triggers do not invalidate the
+    // ledger invariant during test cleanup.
 }
