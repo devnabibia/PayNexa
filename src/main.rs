@@ -358,8 +358,30 @@ fn auth(s: &Store, h: &HeaderMap) -> Result<String, ApiErr> {
 #[derive(Deserialize)]
 struct NewOrg { name: String }
 async fn h_org(State(a): State<App>, Json(b): Json<NewOrg>) -> Out {
-    if b.name.trim().is_empty() { return Err(bad("name is required")); }
-    let (id, key, secret) = create_org(&mut a.lock(), &b.name);
+    let name = b.name.trim();
+    if name.is_empty() { return Err(bad("name is required")); }
+    if name.len() > 160 { return Err(bad("organisation name must be 160 characters or fewer")); }
+    // Persist the tenant and hashed API key together before exposing credentials.
+    let id = uid("org");
+    let key = format!("nc_test_{}", uuid::Uuid::new_v4().simple());
+    let secret = format!("whsec_{}", uuid::Uuid::new_v4().simple());
+    if let Some(db) = &a.db {
+        let mut tx = db.begin().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
+        sqlx::query("insert into organizations (id, name, webhook_secret_hash) values ($1, $2, $3)")
+            .bind(&id).bind(name).bind(hash(&secret)).execute(&mut *tx).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create organisation".into()))?;
+        sqlx::query("insert into api_keys (id, organization_id, key_hash, label) values ($1, $2, $3, 'default')")
+            .bind(uuid::Uuid::new_v4()).bind(&id).bind(hash(&key)).execute(&mut *tx).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create API key".into()))?;
+        tx.commit().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit organisation".into()))?;
+    }
+    {
+        let mut s = a.lock();
+        s.keys.insert(hash(&key), id.clone());
+        s.orgs.insert(id.clone(), Org { name: name.into(), secret: secret.clone() });
+        s.touch("org", id.clone());
+        s.touch("key", hash(&key));
+    }
     a.flush().await;
     ok(StatusCode::CREATED, json!({ "org_id": id, "api_key": key, "webhook_secret": secret, "note": "store the API key now; it is not shown again" }))
 }
@@ -388,18 +410,33 @@ async fn h_health(State(a): State<App>, h: HeaderMap, Path(id): Path<String>, Js
 #[derive(Deserialize)]
 struct NewInv { reference: String, amount: i64, #[serde(default)] customer: String }
 async fn h_inv_new(State(a): State<App>, h: HeaderMap, Json(b): Json<NewInv>) -> Out {
-    let inv = {
+    if b.amount <= 0 || b.reference.trim().is_empty() { return Err(bad("reference and a positive amount are required")); }
+    if b.reference.len() > 120 || b.customer.len() > 200 { return Err(bad("invoice reference or customer is too long")); }
+    let org = {
+        let s = a.lock();
+        auth(&s, &h)?
+    };
+    let inv = Invoice { id: uid("inv"), org: org.clone(), reference: b.reference.trim().into(), customer: b.customer.trim().into(), amount: b.amount, paid: 0, status: InvStatus::Open };
+    if let Some(db) = &a.db {
+        let result = sqlx::query("insert into invoices (id, organization_id, reference, customer_reference, amount_minor, amount_paid_minor, currency, status) values ($1, $2, $3, $4, $5, 0, 'KES', 'open')")
+            .bind(&inv.id).bind(&org).bind(&inv.reference).bind(&inv.customer).bind(inv.amount).execute(db).await;
+        if let Err(e) = result {
+            if let sqlx::Error::Database(ref d) = e {
+                if d.constraint() == Some("invoices_organization_id_reference_key") {
+                    return Err(ApiErr(StatusCode::CONFLICT, "reference already exists".into()));
+                }
+            }
+            return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist invoice".into()));
+        }
+    }
+    {
         let mut s = a.lock();
-        let org = auth(&s, &h)?;
-        if b.amount <= 0 || b.reference.is_empty() { return Err(bad("reference and a positive amount are required")); }
-        if s.invoices.iter().any(|i| i.org == org && i.reference == b.reference) {
+        if s.invoices.iter().any(|i| i.org == org && i.reference == inv.reference) {
             return Err(ApiErr(StatusCode::CONFLICT, "reference already exists".into()));
         }
-        let inv = Invoice { id: uid("inv"), org, reference: b.reference, customer: b.customer, amount: b.amount, paid: 0, status: InvStatus::Open };
         s.invoices.push(inv.clone());
         s.touch("invoice", inv.id.clone());
-        inv
-    };
+    }
     a.flush().await;
     ok(StatusCode::CREATED, inv)
 }
