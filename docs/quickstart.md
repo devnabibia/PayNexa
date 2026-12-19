@@ -108,7 +108,7 @@ curl -X POST http://localhost:8080/v1/invoices \
   -d '{"reference":"INV-1001","amount":250000,"customer":"Example customer"}'
 ```
 
-## 6. Initiate a sandbox payment
+## 7. Initiate a sandbox payment
 
 Use a unique idempotency key for each logical payment. The `Idempotency-Key` header is mandatory whenever PostgreSQL is configured; in-memory local development keeps it optional. Repeating a completed request with the same key and payload returns the original payment; reusing that key with a different payload returns HTTP 409. A duplicate while the original request is processing also returns HTTP 409.
 
@@ -122,7 +122,7 @@ curl -X POST http://localhost:8080/v1/payments \
   -d '{"amount":250000,"currency":"KES","reference":"INV-1001","phone":"+254700000001","routing":{"prefer":["mpesa"],"failover":true}}'
 ```
 
-## 7. Read payments and reconciliation
+## 8. Read payments and reconciliation
 
 - `GET /v1/idempotency/unknown` — list tenant-scoped payment requests whose provider outcome could not be confirmed after persistence failure. The response contains the idempotency key, a request fingerprint, merchant reference (if supplied), amount, currency, and creation time; it does not include a phone number or the full request body. Use a non-sensitive order/reference code here—do not place customer names, phone numbers, or account numbers in the merchant reference. This requires the `reconciliation:read` scope. Check each idempotency key with the provider before taking any manual action; PayNexa will not automatically retry it.
 
@@ -135,7 +135,7 @@ curl -X POST http://localhost:8080/v1/payments \
 
 All these endpoints require the bearer API key.
 
-## 8. Run the dashboard
+## 9. Run the dashboard
 
 ```bash
 cd dashboard
@@ -146,7 +146,7 @@ npm run dev
 
 Set `VITE_API_URL` to the API origin if it is not running on localhost:8080.
 
-## 9. Register a webhook endpoint
+## 10. Register a webhook endpoint
 
 PostgreSQL and a 32-byte encryption key are required. Set `WEBHOOK_ENCRYPTION_KEY` to 64 hexadecimal characters. Never commit the key.
 
