@@ -107,3 +107,71 @@ async fn postgres_enforces_nonempty_balanced_ledger_per_currency() {
     // Leave successful rows in place so DELETE triggers do not invalidate the
     // ledger invariant during test cleanup.
 }
+
+
+#[tokio::test]
+async fn postgres_rejects_mutation_of_committed_ledger_records() {
+    let Some(pool) = setup().await else {
+        eprintln!("DATABASE_URL is not configured; skipping PostgreSQL integration test");
+        return;
+    };
+    let org = create_org(&pool).await;
+    let journal_id = Uuid::new_v4();
+    let debit_id = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+
+    sqlx::query("insert into ledger_transactions (id, organization_id, description) values ($1, $2, 'immutable journal')")
+        .bind(journal_id)
+        .bind(&org)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    for (id, direction) in [(debit_id, "debit"), (Uuid::new_v4(), "credit")] {
+        sqlx::query("insert into ledger_entries (id, transaction_id, organization_id, account_code, direction, amount_minor, currency) values ($1, $2, $3, 'immutable_test', $4, 500, 'KES')")
+            .bind(id)
+            .bind(journal_id)
+            .bind(&org)
+            .bind(direction)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.expect("balanced journal should commit");
+
+    let update_entry = sqlx::query("update ledger_entries set amount_minor = 600 where id = $1")
+        .bind(debit_id)
+        .execute(&pool)
+        .await;
+    assert!(
+        update_entry.is_err(),
+        "committed ledger entry unexpectedly allowed an update"
+    );
+
+    let delete_entry = sqlx::query("delete from ledger_entries where id = $1")
+        .bind(debit_id)
+        .execute(&pool)
+        .await;
+    assert!(
+        delete_entry.is_err(),
+        "committed ledger entry unexpectedly allowed deletion"
+    );
+
+    let update_journal = sqlx::query("update ledger_transactions set description = 'rewritten' where id = $1")
+        .bind(journal_id)
+        .execute(&pool)
+        .await;
+    assert!(
+        update_journal.is_err(),
+        "committed ledger transaction unexpectedly allowed an update"
+    );
+
+    let delete_journal = sqlx::query("delete from ledger_transactions where id = $1")
+        .bind(journal_id)
+        .execute(&pool)
+        .await;
+    assert!(
+        delete_journal.is_err(),
+        "committed ledger transaction unexpectedly allowed deletion"
+    );
+}
