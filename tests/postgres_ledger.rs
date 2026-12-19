@@ -242,3 +242,71 @@ async fn postgres_webhook_outbox_is_tenant_scoped_and_deduplicated() {
         "cross-tenant webhook endpoint reference was accepted"
     );
 }
+
+
+#[tokio::test]
+async fn postgres_webhook_worker_claim_query_uses_skip_locked_queue_semantics() {
+    let Some(pool) = setup().await else {
+        eprintln!("DATABASE_URL is not configured; skipping PostgreSQL integration test");
+        return;
+    };
+    let org = create_org(&pool).await;
+    let endpoint_id = Uuid::new_v4();
+    let event_id = format!("worker_claim_{}", Uuid::new_v4().simple());
+    let delivery_id = Uuid::new_v4();
+
+    sqlx::query("insert into webhook_endpoints (id, organization_id, url, secret_ciphertext) values ($1, $2, 'https://hooks.example.test/worker', $3)")
+        .bind(endpoint_id)
+        .bind(&org)
+        .bind(vec![1_u8, 2, 3, 4])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, 'payment.succeeded', '{}'::jsonb, 'test-signature')")
+        .bind(&event_id)
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) values ($1, $2, $3, $4)")
+        .bind(delivery_id)
+        .bind(&org)
+        .bind(endpoint_id)
+        .bind(&event_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // This is the same lock/limit ordering used by the worker. Keep the first
+    // transaction open to prove a second worker skips rather than double-claims.
+    let mut first = pool.begin().await.unwrap();
+    let claimed: Option<Uuid> = sqlx::query_scalar(
+        "select d.id from webhook_deliveries d \
+         join webhook_endpoints e on e.id = d.endpoint_id and e.organization_id = d.organization_id \
+         join webhook_events ev on ev.id = d.event_id and ev.organization_id = d.organization_id \
+         where e.enabled = true and d.status = 'pending' \
+         order by d.next_attempt_at, d.created_at limit 10 for update of d skip locked"
+    )
+    .fetch_optional(&mut *first)
+    .await
+    .expect("worker queue claim query should be valid PostgreSQL");
+    assert_eq!(claimed, Some(delivery_id));
+
+    let mut second = pool.begin().await.unwrap();
+    let skipped: Option<Uuid> = sqlx::query_scalar(
+        "select d.id from webhook_deliveries d \
+         join webhook_endpoints e on e.id = d.endpoint_id and e.organization_id = d.organization_id \
+         join webhook_events ev on ev.id = d.event_id and ev.organization_id = d.organization_id \
+         where e.enabled = true and d.status = 'pending' \
+         order by d.next_attempt_at, d.created_at limit 10 for update of d skip locked"
+    )
+    .fetch_optional(&mut *second)
+    .await
+    .expect("second worker claim query should be valid PostgreSQL");
+    assert_eq!(skipped, None, "a concurrent worker must skip locked deliveries");
+
+    second.rollback().await.unwrap();
+    first.rollback().await.unwrap();
+}
