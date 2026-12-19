@@ -84,7 +84,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 ## Deployment
 
-A Render Blueprint and Dockerfile are included. The Blueprint provisions the API and dashboard; the standalone webhook worker is intentionally not provisioned automatically because Render background workers require a paid compute plan. To run it, create a Background Worker from the same repository and branch, use the Dockerfile, set its Docker command to `/usr/local/bin/webhook_worker`, and provide the exact same `DATABASE_URL` and `WEBHOOK_ENCRYPTION_KEY` as the API. Configure secrets in the hosting dashboard; never commit `.env` files, provider credentials, API keys, or webhook secrets.
+A Render Blueprint and Dockerfile are included. The Blueprint provisions the API, dashboard, and PostgreSQL. Set `PAYNEXA_SIGNUP_TOKEN` (at least 32 random characters) and `WEBHOOK_ENCRYPTION_KEY` in the API service's secret environment before creating organisations or webhook endpoints; `PAYNEXA_RATE_LIMIT_PER_MINUTE` defaults to 120. The Blueprint provisions the API and dashboard; the standalone webhook worker is intentionally not provisioned automatically because Render background workers require a paid compute plan. To run it, create a Background Worker from the same repository and branch, use the Dockerfile, set its Docker command to `/usr/local/bin/webhook_worker`, and provide the exact same `DATABASE_URL` and `WEBHOOK_ENCRYPTION_KEY` as the API. Configure secrets in the hosting dashboard; never commit `.env` files, provider credentials, API keys, or webhook secrets.
 
 Built by **Nabibia Systems**.
 
