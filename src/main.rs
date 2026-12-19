@@ -1,7 +1,7 @@
 //! PayNexa core: multi-tenant payment orchestration and reconciliation.
 use axum::{
     extract::{Path, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -497,7 +497,7 @@ fn router(app: App) -> Router {
         .layer(CorsLayer::new()
             .allow_origin(allowed_origins)
             .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, HeaderValue::from_static("idempotency-key").into()]))
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, HeaderName::from_static("idempotency-key")]))
         .with_state(app)
 }
 
