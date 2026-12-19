@@ -145,6 +145,19 @@ paths:
         '400': { description: Invalid provider, currency, date, duplicate reference, or amount arithmetic }
         '409': { description: Batch or provider transaction was already imported }
         '503': { description: PostgreSQL or organisation signing secret unavailable }
+  /v1/settlements/{id}/reprocess:
+    post:
+      summary: Recheck unresolved settlement lines against newly recorded payments
+      description: Re-evaluates lines that are not yet matched, updates their payment links and the batch status in one transaction, then writes an audit entry and signed webhook event.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Updated settlement match and review counts }
+        '404': { description: Settlement batch not found for this organisation }
+        '503': { description: PostgreSQL or organisation signing secret unavailable }
   /v1/settlements/{id}:
     get:
       summary: Retrieve settlement batch details and line-level match results
