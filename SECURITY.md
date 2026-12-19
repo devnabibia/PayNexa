@@ -14,9 +14,9 @@ Known production blockers include:
 - API keys are hashed for lookup, but key creation, rotation, revocation, scopes, and last-used tracking are not yet implemented.
 - The active application persistence path uses a generic JSONB record table and process-local state; the typed financial schema is a foundation, not yet the active repository layer.
 - Idempotency is process-local and is not atomic across multiple service instances.
-- Webhook event records are signed, but outbound webhook delivery, retries, endpoint verification, and replay protection are not implemented.
+- Webhook events are signed and PostgreSQL now has tenant-scoped endpoint and delivery-outbox tables, but outbound HTTP delivery, DNS/IP-based SSRF protection, endpoint verification, retry scheduling, and replay protection are not implemented. Endpoint secrets must be encrypted by the application before persistence.
 - Provider adapters are deterministic simulations; no live payment network is contacted.
-- Webhook secrets are currently stored in application state and require managed encryption before production.
+- The legacy webhook signing secret remains in compatibility application state and requires managed encryption before production.
 - Production CORS policy, rate limiting, request size limits, structured audit logging, and monitoring require hardening.
 
 ## Before production
