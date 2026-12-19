@@ -139,6 +139,19 @@ paths:
       summary: List generated signed event records
       responses:
         '200': { description: Event records }
+  /v1/webhooks/{id}/rotate-secret:
+    post:
+      summary: Rotate an endpoint signing secret
+      description: The new signing secret is returned once. Update the receiver immediately; the previous secret stops working.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: New signing secret returned once }
+        '404': { description: Endpoint not found for this organisation }
+        '503': { description: Secret encryption is unavailable }
   /v1/webhooks/{id}/deliveries:
     get:
       summary: List recent delivery attempts for an organisation-owned endpoint
