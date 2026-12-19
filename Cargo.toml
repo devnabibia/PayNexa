@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 axum = "0.7.5"
-tokio = { version = "1.38", features = ["macros", "rt-multi-thread", "net"] }
+tokio = { version = "1.38", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hmac = "0.12"
@@ -17,3 +17,4 @@ tower-http = { version = "0.5", features = ["cors"] }
 
 aes-gcm = "0.10"
 url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
