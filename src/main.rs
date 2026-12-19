@@ -2860,9 +2860,56 @@ mod tests {
         ).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).bind(&org).fetch_one(&db).await.unwrap();
         assert_eq!(linked_payment.as_deref(), Some(late_payment_id.as_str()));
 
+        let amount_mismatch_item: uuid::Uuid = sqlx::query_scalar(
+            "select id from settlement_items where batch_id=$1 and organization_id=$2 and provider_reference='SET-AMOUNT'"
+        ).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).bind(&org).fetch_one(&db).await.unwrap();
+        let amount_mismatch_payment: String = sqlx::query_scalar(
+            "select id from payments where organization_id=$1 and provider_reference='SET-AMOUNT' limit 1"
+        ).bind(&org).fetch_one(&db).await.unwrap();
+        let mismatch_manual = h_settlement_manual_match(
+            State(app.clone()),
+            headers.clone(),
+            Path((batch_id.clone(), amount_mismatch_item.to_string())),
+            Json(ManualSettlementMatch {
+                payment_id: amount_mismatch_payment,
+                reason: "Provider gross amount differs".into(),
+            }),
+        ).await;
+        assert!(matches!(mismatch_manual, Err(ApiErr(StatusCode::CONFLICT, _))));
+
+        let ambiguous_item_id: uuid::Uuid = sqlx::query_scalar(
+            "select id from settlement_items where batch_id=$1 and organization_id=$2 and provider_reference='SET-AMBIGUOUS'"
+        ).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).bind(&org).fetch_one(&db).await.unwrap();
+        let ambiguous_payment_id: String = sqlx::query_scalar(
+            "select id from payments where organization_id=$1 and provider_reference='SET-AMBIGUOUS' order by id limit 1"
+        ).bind(&org).fetch_one(&db).await.unwrap();
+        let (manual_status, Json(manual_body)) = h_settlement_manual_match(
+            State(app.clone()),
+            headers.clone(),
+            Path((batch_id.clone(), ambiguous_item_id.to_string())),
+            Json(ManualSettlementMatch {
+                payment_id: ambiguous_payment_id.clone(),
+                reason: "Verified against provider receipt".into(),
+            }),
+        ).await.unwrap();
+        assert_eq!(manual_status, StatusCode::OK);
+        assert_eq!(manual_body["matched_count"], 3);
+        assert_eq!(manual_body["review_count"], 3);
+
+        let second_manual = h_settlement_manual_match(
+            State(app.clone()),
+            headers.clone(),
+            Path((batch_id.clone(), ambiguous_item_id.to_string())),
+            Json(ManualSettlementMatch {
+                payment_id: ambiguous_payment_id,
+                reason: "Attempt duplicate match".into(),
+            }),
+        ).await;
+        assert!(matches!(second_manual, Err(ApiErr(StatusCode::CONFLICT, _))));
+
         let (_, Json(updated_list)) = h_settlements(State(app.clone()), headers.clone()).await.unwrap();
-        assert_eq!(updated_list[0]["matched_count"], 2);
-        assert_eq!(updated_list[0]["review_count"], 4);
+        assert_eq!(updated_list[0]["matched_count"], 3);
+        assert_eq!(updated_list[0]["review_count"], 3);
 
         let mut cross_tenant_headers = HeaderMap::new();
         cross_tenant_headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {other_token}")).unwrap());
@@ -2877,12 +2924,18 @@ mod tests {
         let reprocess_events: i64 = sqlx::query_scalar("select count(*) from webhook_events where organization_id=$1 and event_type='settlement.batch.reprocessed'")
             .bind(&org).fetch_one(&db).await.unwrap();
         assert_eq!(reprocess_events, 1);
+        let manual_events: i64 = sqlx::query_scalar("select count(*) from webhook_events where organization_id=$1 and event_type='settlement.item.manually_matched'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(manual_events, 1);
         let audits: i64 = sqlx::query_scalar("select count(*) from audit_logs where organization_id=$1 and action='settlement.batch.imported'")
             .bind(&org).fetch_one(&db).await.unwrap();
         assert_eq!(audits, 1);
         let reprocess_audits: i64 = sqlx::query_scalar("select count(*) from audit_logs where organization_id=$1 and action='settlement.batch.reprocessed'")
             .bind(&org).fetch_one(&db).await.unwrap();
         assert_eq!(reprocess_audits, 1);
+        let manual_audits: i64 = sqlx::query_scalar("select count(*) from audit_logs where organization_id=$1 and action='settlement.item.manually_matched'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(manual_audits, 1);
 
         sqlx::query("delete from organizations where id in ($1, $2)")
             .bind(&org).bind(&other_org).execute(&db).await.unwrap();
