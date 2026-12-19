@@ -22,3 +22,10 @@ Known production blockers include:
 ## Before production
 
 Require a security review, threat model, tenant-isolation tests, database transaction and concurrency tests, credential encryption and rotation, webhook SSRF defenses and signature verification, provider certification, backup/restore drills, incident response procedures, and legal/regulatory review in every launch market.
+
+
+## Organisation signup
+
+When `DATABASE_URL` is configured, organisation creation is disabled unless `PAYNEXA_SIGNUP_TOKEN` is set to a private value of at least 32 characters. Clients must send the matching `X-PayNexa-Signup-Token` header. Keep this value out of source control, browser build-time configuration, logs, and public issue reports. Rotate it by updating the API environment and sharing the replacement only with approved sandbox users.
+
+This is an invite-only sandbox gate, not an account system. Before production, replace it with proper user authentication, tenant ownership, role-based access control, registration approvals, and abuse monitoring.
