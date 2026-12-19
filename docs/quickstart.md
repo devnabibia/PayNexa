@@ -99,7 +99,7 @@ curl -X POST http://localhost:8080/v1/invoices \
 
 ## 6. Initiate a sandbox payment
 
-Use a unique idempotency key for each logical payment. Repeating a completed request with the same key and payload returns the original payment; reusing that key with a different payload returns HTTP 409. A duplicate while the original request is processing also returns HTTP 409.
+Use a unique idempotency key for each logical payment. The `Idempotency-Key` header is mandatory whenever PostgreSQL is configured; in-memory local development keeps it optional. Repeating a completed request with the same key and payload returns the original payment; reusing that key with a different payload returns HTTP 409. A duplicate while the original request is processing also returns HTTP 409.
 
 If the provider call may have run but PostgreSQL could not commit the result, PayNexa keeps the reservation in an `unknown` state. A reservation still in `processing` for more than five minutes is also changed to `unknown`. Reusing an unknown key will **not** start another provider attempt. Check the provider's status through its official status-query/support channel and resolve the payment operationally before taking any further action. A self-service unknown-outcome recovery endpoint is not implemented yet:
 
