@@ -927,6 +927,9 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
         }
         Some(key.to_string())
     } else { None };
+    if a.db.is_some() && idem.is_none() {
+        return Err(bad("Idempotency-Key is required for payment requests when PostgreSQL is configured"));
+    }
     let org = {
         let s = a.lock();
         auth(&s, &h)?
