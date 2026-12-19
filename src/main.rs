@@ -441,9 +441,35 @@ fn auth(s: &Store, h: &HeaderMap) -> Result<String, ApiErr> {
     s.keys.get(&hash(t)).cloned().ok_or(ApiErr(StatusCode::UNAUTHORIZED, "invalid API key".into()))
 }
 
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0_u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
 #[derive(Deserialize)]
 struct NewOrg { name: String }
-async fn h_org(State(a): State<App>, Json(b): Json<NewOrg>) -> Out {
+async fn h_org(State(a): State<App>, h: HeaderMap, Json(b): Json<NewOrg>) -> Out {
+    // Persistent deployments require an operator-issued invite token. In-memory
+    // local development remains open so the sandbox can be explored without setup.
+    if a.db.is_some() {
+        let expected = std::env::var("PAYNEXA_SIGNUP_TOKEN")
+            .ok()
+            .filter(|token| token.len() >= 32)
+            .ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "organisation signup is disabled; configure a PAYNEXA_SIGNUP_TOKEN of at least 32 characters".into()))?;
+        let provided = h.get("x-paynexa-signup-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !constant_time_equal(expected.as_bytes(), provided.as_bytes()) {
+            return Err(ApiErr(StatusCode::UNAUTHORIZED, "a valid organisation invite token is required".into()));
+        }
+    }
+
     let name = b.name.trim();
     if name.is_empty() { return Err(bad("name is required")); }
     if name.len() > 160 { return Err(bad("organisation name must be 160 characters or fewer")); }
@@ -1300,6 +1326,13 @@ mod tests {
     }
     fn invoice(s: &mut Store, org: &str, r: &str, amt: i64) {
         s.invoices.push(Invoice { id: uid("inv"), org: org.into(), reference: r.into(), customer: String::new(), amount: amt, paid: 0, status: InvStatus::Open });
+    }
+
+    #[test]
+    fn signup_token_comparison_requires_an_exact_match() {
+        assert!(constant_time_equal(b"invite-token-value", b"invite-token-value"));
+        assert!(!constant_time_equal(b"invite-token-value", b"invite-token-valuF"));
+        assert!(!constant_time_equal(b"short", b"longer"));
     }
 
     #[test]
