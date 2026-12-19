@@ -139,6 +139,36 @@ paths:
       summary: List generated signed event records
       responses:
         '200': { description: Event records }
+  /v1/webhooks/{id}:
+    patch:
+      summary: Enable or disable a webhook endpoint
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200': { description: Endpoint state updated }
+        '404': { description: Endpoint not found for this organisation }
+    delete:
+      summary: Delete a webhook endpoint and its queued deliveries
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Endpoint deleted }
+        '404': { description: Endpoint not found for this organisation }
   /v1/webhooks:
     get:
       summary: List this organisation's webhook endpoints
