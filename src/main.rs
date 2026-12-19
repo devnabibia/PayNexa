@@ -728,6 +728,22 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
             }
         }
 
+
+        // Persist payment events and fan them out to subscribed tenant endpoints
+        // in the same transaction as the payment and ledger journal.
+        for event in staged.events.iter().filter(|event| event.org == org && event.body.contains(&payment.id)) {
+            let payload: Value = serde_json::from_str(&event.body)
+                .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode webhook event".into()))?;
+            sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, $3, $4, $5) on conflict (id) do nothing")
+                .bind(&event.id).bind(&org).bind(&event.r#type).bind(payload).bind(&event.signature)
+                .execute(&mut *tx).await
+                .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist webhook event".into()))?;
+            sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) select $1, organization_id, id, $2 from webhook_endpoints where organization_id = $3 and enabled = true and (cardinality(event_types) = 0 or $4 = any(event_types)) on conflict (endpoint_id, event_id) do nothing")
+                .bind(uuid::Uuid::new_v4()).bind(&event.id).bind(&org).bind(&event.r#type)
+                .execute(&mut *tx).await
+                .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not enqueue webhook delivery".into()))?;
+        }
+
         let body = serde_json::to_value(&payment).map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode payment".into()))?;
         if let Some(key) = &idem {
             sqlx::query("update idempotency_keys set payment_id = $3, response_status = 201, response_body = $4 where organization_id = $1 and idempotency_key = $2")
