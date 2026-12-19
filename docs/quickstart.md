@@ -90,7 +90,13 @@ curl -X POST http://localhost:8080/v1/webhooks \
   -d '{"url":"https://example.com/payments/webhook","description":"Payments listener","event_types":["payment.succeeded","payment.failed"]}'
 ```
 
-The response returns a signing secret once. Store it securely; the database stores only AES-256-GCM ciphertext. List configured endpoints with `GET /v1/webhooks`. Registration does not trigger outbound delivery yet: the worker, event fan-out, DNS/IP pinning, and retry loop are still under development.
+The response returns a signing secret once. Store it securely; the database stores only AES-256-GCM ciphertext. List configured endpoints with `GET /v1/webhooks`. Payment events are written to the delivery outbox in the same PostgreSQL transaction as the payment. To process deliveries locally, start a second process after setting `DATABASE_URL` and `WEBHOOK_ENCRYPTION_KEY`:
+
+```bash
+cargo run --release --bin webhook_worker
+```
+
+The worker retries failed requests with bounded backoff. Endpoint verification and receiver-side replay protection are not yet implemented.
 
 ## Production limitations
 
