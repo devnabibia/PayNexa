@@ -1677,12 +1677,31 @@ fn valid_settlement_currency(value: &str) -> bool {
 
 fn valid_settlement_date(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes.iter().enumerate().all(|(index, byte)| {
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes.iter().enumerate().all(|(index, byte)| {
             index == 4 || index == 7 || byte.is_ascii_digit()
         })
+    {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        value[0..4].parse::<i32>(),
+        value[5..7].parse::<u32>(),
+        value[8..10].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day >= 1 && day <= days_in_month
 }
 
 async fn h_settlement_import(
@@ -1949,11 +1968,11 @@ async fn h_settlement_reprocess(
 
     let mut tx = db.begin().await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start settlement reprocessing".into()))?;
-    let batch: Option<(String, String)> = sqlx::query_as(
-        "select provider, batch_reference from settlement_batches where id = $1 and organization_id = $2 for update"
+    let batch: Option<(String, String, String)> = sqlx::query_as(
+        "select provider, batch_reference, trim(currency) from settlement_batches where id = $1 and organization_id = $2 for update"
     ).bind(batch_id).bind(&org).fetch_optional(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load settlement batch".into()))?;
-    let (provider, batch_reference) = batch
+    let (provider, batch_reference, batch_currency) = batch
         .ok_or(ApiErr(StatusCode::NOT_FOUND, "settlement batch not found".into()))?;
 
     let rows: Vec<SettlementReprocessRow> = sqlx::query_as(
@@ -1982,7 +2001,7 @@ async fn h_settlement_reprocess(
         let (payment_id, status) = match matches.as_slice() {
             [] => { still_missing += 1; (None, "missing_payment") }
             [one] if one.3 != "succeeded" => { exceptions += 1; (Some(one.0.clone()), "exception") }
-            [one] if one.2.as_str() != item_currency.as_str() => { currency_mismatches += 1; (Some(one.0.clone()), "currency_mismatch") }
+            [one] if item_currency.as_str() != batch_currency.as_str() || one.2.as_str() != item_currency.as_str() => { currency_mismatches += 1; (Some(one.0.clone()), "currency_mismatch") }
             [one] if one.1 != *gross_amount => { amount_mismatches += 1; (Some(one.0.clone()), "amount_mismatch") }
             [one] => { newly_matched += 1; (Some(one.0.clone()), "matched") }
             _ => { ambiguous += 1; (None, "ambiguous_payment") }
@@ -2717,6 +2736,10 @@ mod tests {
         assert!(!valid_settlement_currency("kes"));
         assert!(!valid_settlement_currency("KESH"));
         assert!(valid_settlement_date("2026-12-19"));
+        assert!(valid_settlement_date("2024-02-29"));
+        assert!(!valid_settlement_date("2025-02-29"));
+        assert!(!valid_settlement_date("2026-02-30"));
+        assert!(!valid_settlement_date("2026-13-19"));
         assert!(!valid_settlement_date("19-12-2026"));
         assert!(!valid_settlement_date("2026-1-19"));
     }
