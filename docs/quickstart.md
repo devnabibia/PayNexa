@@ -2,33 +2,41 @@
 
 PayNexa currently exposes a **sandbox prototype API**. The built-in M-Pesa, Airtel Money and card adapters are deterministic simulations; they do not contact payment networks and do not move real money.
 
-## 1. Start the API
+## 1. Configure and start the API
 
-From the repository root:
+The API listens on `http://localhost:8080`. Set `DATABASE_URL` to a PostgreSQL connection string to enable typed financial persistence and compatibility storage for prototype-only state. API key management, scopes, and webhook delivery records require PostgreSQL. Without it, prototype data is held in memory and is lost on restart.
+
+For PostgreSQL-backed mode, configure the signup token and encryption key **before** starting the API. The encryption key must be 64 hexadecimal characters representing 32 random bytes. It protects both organisation event-signing secrets and webhook endpoint secrets. Keep the same key across restarts and back it up securely.
+
+Bash:
+
+```bash
+export DATABASE_URL="postgres://user:password@localhost:5432/paynexa"
+export PAYNEXA_SIGNUP_TOKEN="$(openssl rand -hex 32)"
+export WEBHOOK_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+```
+
+PowerShell:
+
+```powershell
+$env:DATABASE_URL = "postgres://user:password@localhost:5432/paynexa"
+$inviteBytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($inviteBytes)
+$env:PAYNEXA_SIGNUP_TOKEN = [Convert]::ToHexString($inviteBytes).ToLower()
+$keyBytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($keyBytes)
+$env:WEBHOOK_ENCRYPTION_KEY = [Convert]::ToHexString($keyBytes).ToLower()
+```
+
+Then start from the repository root:
 
 ```bash
 cargo run
 ```
 
-The API listens on `http://localhost:8080`. Set `DATABASE_URL` to a PostgreSQL connection string to enable typed financial persistence and compatibility storage for prototype-only state. API key management, scopes, and webhook delivery records require PostgreSQL. Without it, prototype data is held in memory and is lost on restart.
-
 ## 2. Create a sandbox organisation
 
-In in-memory local development, organisation creation is open for convenience. When `DATABASE_URL` is configured, signup is disabled unless the operator sets an invite token of at least 32 characters:
-
-```bash
-export PAYNEXA_SIGNUP_TOKEN="$(openssl rand -hex 32)"
-```
-
-For PowerShell:
-
-```powershell
-$bytes = New-Object byte[] 32
-[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
-$env:PAYNEXA_SIGNUP_TOKEN = [Convert]::ToHexString($bytes).ToLower()
-```
-
-Then provide that token in the dashboard signup form, or send it as `X-PayNexa-Signup-Token`:
+In in-memory local development, organisation creation is open for convenience. When `DATABASE_URL` is configured, signup requires the `PAYNEXA_SIGNUP_TOKEN` set above. Provide that token in the dashboard signup form, or send it as `X-PayNexa-Signup-Token`:
 
 ```bash
 curl -X POST http://localhost:8080/v1/organizations \
@@ -37,7 +45,7 @@ curl -X POST http://localhost:8080/v1/organizations \
   -d '{"name":"Example SACCO"}'
 ```
 
-The response includes `org_id`, `api_key`, and `webhook_secret`. Save the API key immediately. Do not commit credentials or expose invite tokens in frontend production code. This shared invite-token gate is intended for controlled sandbox access; production onboarding still needs real user authentication, approval workflows, and abuse monitoring.
+The response includes `org_id`, `api_key`, and `webhook_secret`. Save the API key and webhook secret securely; the organisation signing secret is encrypted in PostgreSQL and returned only at creation. Existing sandbox organisations with legacy plaintext secrets are migrated to encrypted storage on startup. The API will fail startup if it cannot encrypt or decrypt an existing organisation secret, so set the correct `WEBHOOK_ENCRYPTION_KEY` before upgrading. Do not commit credentials or expose invite tokens in frontend production code. This shared invite-token gate is intended for controlled sandbox access; production onboarding still needs real user authentication, approval workflows, and abuse monitoring.
 
 ## 3. Make an authenticated request
 
