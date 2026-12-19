@@ -10,6 +10,9 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
+use std::net::IpAddr;
+use url::Url;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower_http::cors::CorsLayer;
 use std::{
@@ -464,6 +467,86 @@ async fn h_org(State(a): State<App>, Json(b): Json<NewOrg>) -> Out {
     ok(StatusCode::CREATED, json!({ "org_id": id, "api_key": key, "webhook_secret": secret, "note": "store the API key now; it is not shown again" }))
 }
 
+
+#[derive(Deserialize)]
+struct NewWebhookEndpoint {
+    url: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    event_types: Vec<String>,
+}
+fn valid_webhook_url(raw: &str) -> Result<String, ApiErr> {
+    if raw.len() > 2048 { return Err(bad("webhook URL is too long")); }
+    let parsed = Url::parse(raw).map_err(|_| bad("webhook URL must be a valid HTTPS URL"))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none()
+        || !parsed.username().is_empty() || parsed.password().is_some()
+        || parsed.fragment().is_some() {
+        return Err(bad("webhook URL must use HTTPS and cannot contain credentials or a fragment"));
+    }
+    let host = parsed.host_str().unwrap().trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+        || host == "metadata.google.internal" || host == "metadata" {
+        return Err(bad("webhook host is not publicly routable"));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let blocked = match ip {
+            IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local()
+                || v.is_unspecified() || v.is_broadcast() || v.octets()[0] >= 224,
+            IpAddr::V6(v) => v.is_loopback() || v.is_unspecified() || v.is_unique_local()
+                || v.is_unicast_link_local() || v.is_multicast(),
+        };
+        if blocked { return Err(bad("webhook host must be a public address")); }
+    }
+    Ok(parsed.to_string())
+}
+fn encrypt_webhook_secret(secret: &str) -> Result<Vec<u8>, ApiErr> {
+    let encoded = std::env::var("WEBHOOK_ENCRYPTION_KEY")
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook encryption is not configured".into()))?;
+    let key = hex::decode(encoded)
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "WEBHOOK_ENCRYPTION_KEY must be 64 hexadecimal characters".into()))?;
+    if key.len() != 32 {
+        return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "WEBHOOK_ENCRYPTION_KEY must decode to 32 bytes".into()));
+    }
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not initialise secret encryption".into()))?;
+    let nonce_bytes = uuid::Uuid::new_v4().as_bytes()[..12].to_vec();
+    let encrypted = cipher.encrypt(Nonce::from_slice(&nonce_bytes), secret.as_bytes())
+        .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encrypt webhook secret".into()))?;
+    let mut stored = nonce_bytes;
+    stored.extend(encrypted);
+    Ok(stored)
+}
+async fn h_webhook_create(State(a): State<App>, h: HeaderMap, Json(b): Json<NewWebhookEndpoint>) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook endpoints require PostgreSQL".into()))?;
+    let url = valid_webhook_url(b.url.trim())?;
+    if b.description.len() > 160 || b.event_types.len() > 32
+        || b.event_types.iter().any(|v| v.is_empty() || v.len() > 100 || !v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'-')) {
+        return Err(bad("description or event type is invalid"));
+    }
+    let secret = format!("whsec_{}", uuid::Uuid::new_v4().simple());
+    let ciphertext = encrypt_webhook_secret(&secret)?;
+    let id = uuid::Uuid::new_v4();
+    sqlx::query("insert into webhook_endpoints (id, organization_id, url, secret_ciphertext, description, event_types) values ($1, $2, $3, $4, $5, $6)")
+        .bind(id).bind(&org).bind(&url).bind(ciphertext).bind(b.description.trim()).bind(&b.event_types)
+        .execute(db).await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not save webhook endpoint".into()))?;
+    ok(StatusCode::CREATED, json!({
+        "id": id, "url": url, "description": b.description.trim(),
+        "event_types": b.event_types, "enabled": true, "signing_secret": secret,
+        "note": "copy the signing secret now; it is only shown once"
+    }))
+}
+async fn h_webhook_list(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook endpoints require PostgreSQL".into()))?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('id', id, 'url', url, 'description', description, 'event_types', event_types, 'enabled', enabled, 'created_at', created_at) from webhook_endpoints where organization_id = $1 order by created_at desc"
+    ).bind(org).fetch_all(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load webhook endpoints".into()))?;
+    ok(StatusCode::OK, rows)
+}
+
 async fn h_providers(State(a): State<App>, h: HeaderMap) -> Out {
     let s = a.lock();
     let org = auth(&s, &h)?;
@@ -785,6 +868,7 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation", get(h_recon))
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/events", get(h_events))
+        .route("/v1/webhooks", get(h_webhook_list).post(h_webhook_create))
         .layer(CorsLayer::new()
             .allow_origin(allowed_origins)
             .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
