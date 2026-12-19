@@ -521,4 +521,22 @@ async fn postgres_idempotency_unknown_outcomes_are_never_reclaimed() {
     .await
     .unwrap();
     assert_eq!(stored_state, "unknown");
+
+    let other_org = create_org(&pool).await;
+    let other_key = format!("other_payment_{}", Uuid::new_v4().simple());
+    sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state) values ($1, $2, 'other_hash', 'unknown')")
+        .bind(&other_org)
+        .bind(&other_key)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let visible_unknowns: Vec<String> = sqlx::query_scalar(
+        "select idempotency_key from idempotency_keys where organization_id = $1 and state = 'unknown'"
+    )
+    .bind(&org)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(visible_unknowns, vec![key], "unknown outcome list must be tenant-scoped");
 }
