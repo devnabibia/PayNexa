@@ -8,7 +8,8 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 
 ## Current prototype
 
-- Multi-tenant organization creation and bearer API keys
+- Multi-tenant sandbox organization creation and bearer API keys
+- Invite-token gated organisation creation for PostgreSQL-backed deployments
 - Provider selection and sandbox failover
 - Payment and invoice endpoints
 - Idempotency-key support with request-payload mismatch detection in the in-memory domain model
@@ -31,7 +32,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 cargo run
 ```
 
-The API listens on port `8080` by default. Without `DATABASE_URL`, the prototype uses in-memory storage and loses data on restart. Browser origins are blocked by default; set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins such as `http://localhost:5173` for local dashboard development.
+The API listens on port `8080` by default. Without `DATABASE_URL`, the prototype uses in-memory storage and loses data on restart. With PostgreSQL, set `PAYNEXA_SIGNUP_TOKEN` to a private random value of at least 32 characters before creating organisations. Browser origins are blocked by default; set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins such as `http://localhost:5173` for local dashboard development.
 
 With PostgreSQL:
 
@@ -98,7 +99,7 @@ All monetary values are stored as integer minor units (for example, cents) rathe
 ## Security and production-readiness gates
 
 Before any live-money integration:
-- Replace prototype organization creation with an authenticated onboarding and approval process.
+- Replace the PostgreSQL invite-token signup gate with a real authenticated onboarding and approval process; in-memory local development signup remains open.
 - Add scoped API permissions and reliable last-used tracking; API key hashing, tenant-scoped listing, scoped permissions, rotation, revocation, last-used tracking, and PostgreSQL-backed per-key rate limits are implemented in the sandbox.
 - Enforce tenant ownership in every query; add PostgreSQL row-level security as defence in depth.
 - Complete database-transactional payment processing across provider execution, in-memory state, and compatibility writes. The typed PostgreSQL transaction now includes invoice reconciliation, provider attempts, balanced ledger postings, and idempotency response completion, but abandoned reservations, failure recovery, and concurrent payment behavior still need dedicated integration tests.
