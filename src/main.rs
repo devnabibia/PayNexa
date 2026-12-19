@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use hmac::{Hmac, Mac};
@@ -363,6 +363,9 @@ async fn load(db: &PgPool) -> Result<Store, sqlx::Error> {
         s.orgs.entry(id).and_modify(|o| o.name = name.clone())
             .or_insert(Org { name, secret: String::new() });
     }
+    // The typed api_keys table is authoritative. Do not resurrect revoked keys
+    // from older compatibility records during a restart.
+    s.keys.clear();
     let keys: Vec<(String, String)> =
         sqlx::query_as("select key_hash, organization_id from api_keys where revoked_at is null")
             .fetch_all(db).await?;
@@ -446,13 +449,14 @@ async fn h_org(State(a): State<App>, Json(b): Json<NewOrg>) -> Out {
     let id = uid("org");
     let key = format!("nc_test_{}", uuid::Uuid::new_v4().simple());
     let secret = format!("whsec_{}", uuid::Uuid::new_v4().simple());
+    let key_prefix = key[..16].to_string();
     if let Some(db) = &a.db {
         let mut tx = db.begin().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
         sqlx::query("insert into organizations (id, name, webhook_secret_hash) values ($1, $2, $3)")
             .bind(&id).bind(name).bind(hash(&secret)).execute(&mut *tx).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create organisation".into()))?;
-        sqlx::query("insert into api_keys (id, organization_id, key_hash, label) values ($1, $2, $3, 'default')")
-            .bind(uuid::Uuid::new_v4()).bind(&id).bind(hash(&key)).execute(&mut *tx).await
+        sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, 'default')")
+            .bind(uuid::Uuid::new_v4()).bind(&id).bind(hash(&key)).bind(&key_prefix).execute(&mut *tx).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create API key".into()))?;
         tx.commit().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit organisation".into()))?;
     }
@@ -467,6 +471,140 @@ async fn h_org(State(a): State<App>, Json(b): Json<NewOrg>) -> Out {
     ok(StatusCode::CREATED, json!({ "org_id": id, "api_key": key, "webhook_secret": secret, "note": "store the API key now; it is not shown again" }))
 }
 
+#[derive(Deserialize)]
+struct NewApiKey {
+    #[serde(default)]
+    label: String,
+}
+
+async fn h_api_keys(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let current_hash = h.get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(hash);
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "API key management requires PostgreSQL".into()))?;
+    let mut rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('id', id, 'label', label, 'key_prefix', key_prefix, 'created_at', created_at, 'last_used_at', last_used_at, 'revoked_at', revoked_at, 'key_hash', key_hash) from api_keys where organization_id = $1 order by created_at desc"
+    ).bind(&org).fetch_all(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load API keys".into()))?;
+    for row in &mut rows {
+        let is_current = current_hash.as_deref() == row["key_hash"].as_str();
+        if let Some(object) = row.as_object_mut() {
+            object.remove("key_hash");
+            object.insert("is_current".into(), json!(is_current));
+        }
+    }
+    ok(StatusCode::OK, rows)
+}
+
+async fn h_api_key_create(State(a): State<App>, h: HeaderMap, Json(b): Json<NewApiKey>) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let label = b.label.trim();
+    let label = if label.is_empty() { "API key" } else { label };
+    if label.len() > 80 {
+        return Err(bad("API key label must be 80 characters or fewer"));
+    }
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "API key management requires PostgreSQL".into()))?;
+    let id = uuid::Uuid::new_v4();
+    let key = format!("nc_test_{}", uuid::Uuid::new_v4().simple());
+    let key_hash = hash(&key);
+    let key_prefix = key[..16].to_string();
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
+    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, $5)")
+        .bind(id).bind(&org).bind(&key_hash).bind(&key_prefix).bind(label).execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create API key".into()))?;
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'api_key.created', 'api_key', $3, $4)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(id.to_string()).bind(json!({ "label": label }))
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit API key creation".into()))?;
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit API key".into()))?;
+    {
+        let mut store = a.lock();
+        store.keys.insert(key_hash.clone(), org);
+        store.touch("key", key_hash);
+    }
+    a.flush().await;
+    ok(StatusCode::CREATED, json!({
+        "id": id.to_string(), "label": label, "key_prefix": key_prefix,
+        "api_key": key, "note": "copy this API key now; it is only shown once"
+    }))
+}
+
+async fn h_api_key_rotate(
+    State(a): State<App>, h: HeaderMap, Path(id): Path<String>,
+) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let old_id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiErr(StatusCode::NOT_FOUND, "API key not found".into()))?;
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "API key management requires PostgreSQL".into()))?;
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
+    let old_hash: Option<String> = sqlx::query_scalar(
+        "update api_keys set revoked_at = now() where id = $1 and organization_id = $2 and revoked_at is null returning key_hash"
+    ).bind(old_id).bind(&org).fetch_optional(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not rotate API key".into()))?;
+    let Some(old_hash) = old_hash else {
+        return Err(ApiErr(StatusCode::NOT_FOUND, "active API key not found".into()));
+    };
+    let new_id = uuid::Uuid::new_v4();
+    let key = format!("nc_test_{}", uuid::Uuid::new_v4().simple());
+    let new_hash = hash(&key);
+    let key_prefix = key[..16].to_string();
+    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, 'rotated key')")
+        .bind(new_id).bind(&org).bind(&new_hash).bind(&key_prefix).execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create replacement API key".into()))?;
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'api_key.rotated', 'api_key', $3, $4)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(new_id.to_string())
+        .bind(json!({ "replaced_key_id": old_id.to_string() }))
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit API key rotation".into()))?;
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit API key rotation".into()))?;
+    {
+        let mut store = a.lock();
+        store.keys.remove(&old_hash);
+        store.keys.insert(new_hash.clone(), org);
+        store.touch("key", new_hash);
+    }
+    a.flush().await;
+    ok(StatusCode::OK, json!({
+        "id": new_id.to_string(), "replaced_id": old_id.to_string(),
+        "key_prefix": key_prefix, "api_key": key,
+        "note": "the old API key has been revoked; copy the replacement key now"
+    }))
+}
+
+async fn h_api_key_revoke(
+    State(a): State<App>, h: HeaderMap, Path(id): Path<String>,
+) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let key_id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiErr(StatusCode::NOT_FOUND, "API key not found".into()))?;
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "API key management requires PostgreSQL".into()))?;
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
+    let old_hash: Option<String> = sqlx::query_scalar(
+        "update api_keys set revoked_at = now() where id = $1 and organization_id = $2 and revoked_at is null returning key_hash"
+    ).bind(key_id).bind(&org).fetch_optional(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not revoke API key".into()))?;
+    let Some(old_hash) = old_hash else {
+        return Err(ApiErr(StatusCode::NOT_FOUND, "active API key not found".into()));
+    };
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'api_key.revoked', 'api_key', $3, '{}'::jsonb)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(key_id.to_string())
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit API key revocation".into()))?;
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit API key revocation".into()))?;
+    {
+        let mut store = a.lock();
+        store.keys.remove(&old_hash);
+    }
+    ok(StatusCode::OK, json!({ "id": key_id.to_string(), "revoked": true }))
+}
 
 #[derive(Deserialize)]
 struct NewWebhookEndpoint {
@@ -938,6 +1076,9 @@ fn router(app: App) -> Router {
     Router::new()
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
         .route("/v1/organizations", post(h_org))
+        .route("/v1/api-keys", get(h_api_keys).post(h_api_key_create))
+        .route("/v1/api-keys/:id/rotate", post(h_api_key_rotate))
+        .route("/v1/api-keys/:id", delete(h_api_key_revoke))
         .route("/v1/providers", get(h_providers))
         .route("/v1/providers/:id/health", post(h_health))
         .route("/v1/invoices", post(h_inv_new).get(h_inv_list))
