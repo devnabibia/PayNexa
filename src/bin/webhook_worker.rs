@@ -236,3 +236,30 @@ async fn main() {
     }
     eprintln!("PayNexa webhook worker stopped");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_ip_filter_rejects_private_and_reserved_ranges() {
+        assert!(public_ip("8.8.8.8".parse().unwrap()));
+        assert!(public_ip("2606:4700:4700::1111".parse().unwrap()));
+        for address in ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1",
+            "169.254.169.254", "100.64.0.1", "192.0.2.1", "198.51.100.1",
+            "203.0.113.1", "224.0.0.1", "240.0.0.1", "::1",
+            "fc00::1", "fe80::1", "2001:db8::1"] {
+            assert!(!public_ip(address.parse().unwrap()), "unexpectedly allowed {address}");
+        }
+    }
+
+    #[test]
+    fn webhook_signature_is_timestamped_and_versioned() {
+        let first = signature("test-secret", 1_800_000_000, r#"{"type":"payment.succeeded"}"#).unwrap();
+        let same = signature("test-secret", 1_800_000_000, r#"{"type":"payment.succeeded"}"#).unwrap();
+        let other_timestamp = signature("test-secret", 1_800_000_001, r#"{"type":"payment.succeeded"}"#).unwrap();
+        assert_eq!(first, same);
+        assert!(first.starts_with("t=1800000000,v1="));
+        assert_ne!(first, other_timestamp);
+    }
+}
