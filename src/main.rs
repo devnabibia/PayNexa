@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use hmac::{Hmac, Mac};
@@ -537,6 +537,32 @@ async fn h_webhook_create(State(a): State<App>, h: HeaderMap, Json(b): Json<NewW
         "note": "copy the signing secret now; it is only shown once"
     }))
 }
+
+#[derive(Deserialize)]
+struct WebhookEndpointUpdate { enabled: bool }
+async fn h_webhook_update(
+    State(a): State<App>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<WebhookEndpointUpdate>,
+) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook endpoints require PostgreSQL".into()))?;
+    let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into()))?;
+    let result = sqlx::query("update webhook_endpoints set enabled = $3, updated_at = now() where id = $1 and organization_id = $2")
+        .bind(id).bind(org).bind(b.enabled).execute(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update webhook endpoint".into()))?;
+    if result.rows_affected() == 0 { return Err(ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into())); }
+    ok(StatusCode::OK, json!({ "id": id.to_string(), "enabled": b.enabled }))
+}
+async fn h_webhook_delete(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook endpoints require PostgreSQL".into()))?;
+    let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into()))?;
+    let result = sqlx::query("delete from webhook_endpoints where id = $1 and organization_id = $2")
+        .bind(id).bind(org).execute(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not delete webhook endpoint".into()))?;
+    if result.rows_affected() == 0 { return Err(ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into())); }
+    ok(StatusCode::OK, json!({ "id": id.to_string(), "deleted": true }))
+}
+
 async fn h_webhook_list(State(a): State<App>, h: HeaderMap) -> Out {
     let org = { let s = a.lock(); auth(&s, &h)? };
     let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook endpoints require PostgreSQL".into()))?;
@@ -885,9 +911,10 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/events", get(h_events))
         .route("/v1/webhooks", get(h_webhook_list).post(h_webhook_create))
+        .route("/v1/webhooks/:id", patch(h_webhook_update).delete(h_webhook_delete))
         .layer(CorsLayer::new()
             .allow_origin(allowed_origins)
-            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS])
             .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, HeaderName::from_static("idempotency-key")]))
         .with_state(app)
 }
