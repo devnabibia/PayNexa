@@ -95,6 +95,7 @@ enum InvStatus { Open, PartiallyPaid, Paid, Overpaid }
 struct Attempt { provider: String, ok: bool, message: String }
 type ReconciliationRow = (String, String, i64, String, String, i64, i64, String);
 type SettlementPaymentMatch = (String, i64, String, String);
+type SettlementReprocessRow = (uuid::Uuid, String, String, i64, String);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Payment {
@@ -1926,6 +1927,152 @@ async fn h_settlements(State(a): State<App>, h: HeaderMap) -> Out {
     ok(StatusCode::OK, rows)
 }
 
+async fn h_settlement_reprocess(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Out {
+    let org = { let store = a.lock(); auth(&store, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "settlement reprocessing requires PostgreSQL".into(),
+    ))?;
+    let batch_id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiErr(StatusCode::NOT_FOUND, "settlement batch not found".into()))?;
+    let secret = {
+        let store = a.lock();
+        store.orgs.get(&org).map(|record| record.secret.clone()).unwrap_or_default()
+    };
+    if secret.is_empty() {
+        return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "organisation event-signing secret is unavailable".into()));
+    }
+
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start settlement reprocessing".into()))?;
+    let batch: Option<(String, String)> = sqlx::query_as(
+        "select provider, batch_reference from settlement_batches where id = $1 and organization_id = $2 for update"
+    ).bind(batch_id).bind(&org).fetch_optional(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load settlement batch".into()))?;
+    let (provider, batch_reference) = batch
+        .ok_or(ApiErr(StatusCode::NOT_FOUND, "settlement batch not found".into()))?;
+
+    let rows: Vec<SettlementReprocessRow> = sqlx::query_as(
+        "select id, provider, provider_reference, gross_amount_minor, trim(currency) \
+         from settlement_items where batch_id = $1 and organization_id = $2 \
+           and match_status <> 'matched' order by created_at, id for update"
+    ).bind(batch_id).bind(&org).fetch_all(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load settlement review items".into()))?;
+
+    let mut newly_matched = 0_i64;
+    let mut still_missing = 0_i64;
+    let mut amount_mismatches = 0_i64;
+    let mut currency_mismatches = 0_i64;
+    let mut ambiguous = 0_i64;
+    let mut exceptions = 0_i64;
+
+    for (item_id, item_provider, provider_reference, gross_amount, item_currency) in &rows {
+        let matches: Vec<SettlementPaymentMatch> = sqlx::query_as(
+            "select id, amount_minor, trim(currency), status from payments \
+             where organization_id = $1 and provider = $2 and provider_reference = $3 \
+             for update"
+        ).bind(&org).bind(item_provider).bind(provider_reference)
+            .fetch_all(&mut *tx).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not recheck settlement payment".into()))?;
+
+        let (payment_id, status) = match matches.as_slice() {
+            [] => { still_missing += 1; (None, "missing_payment") }
+            [one] if one.3 != "succeeded" => { exceptions += 1; (Some(one.0.clone()), "exception") }
+            [one] if one.2 != *item_currency => { currency_mismatches += 1; (Some(one.0.clone()), "currency_mismatch") }
+            [one] if one.1 != *gross_amount => { amount_mismatches += 1; (Some(one.0.clone()), "amount_mismatch") }
+            [one] => { newly_matched += 1; (Some(one.0.clone()), "matched") }
+            _ => { ambiguous += 1; (None, "ambiguous_payment") }
+        };
+
+        sqlx::query(
+            "update settlement_items set payment_id = $3, match_status = $4 \
+             where id = $1 and organization_id = $2"
+        ).bind(item_id).bind(&org).bind(payment_id).bind(status)
+            .execute(&mut *tx).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update settlement match result".into()))?;
+    }
+
+    let review_count: i64 = sqlx::query_scalar(
+        "select count(*) from settlement_items where batch_id = $1 and organization_id = $2 and match_status <> 'matched'"
+    ).bind(batch_id).bind(&org).fetch_one(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not summarize settlement batch".into()))?;
+    let matched_count: i64 = sqlx::query_scalar(
+        "select count(*) from settlement_items where batch_id = $1 and organization_id = $2 and match_status = 'matched'"
+    ).bind(batch_id).bind(&org).fetch_one(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not summarize settlement batch".into()))?;
+    let batch_status = if review_count == 0 { "matched" } else { "needs_review" };
+    sqlx::query("update settlement_batches set status = $3 where id = $1 and organization_id = $2")
+        .bind(batch_id).bind(&org).bind(batch_status).execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update settlement batch status".into()))?;
+
+    let event_type = "settlement.batch.reprocessed";
+    let event_body = json!({
+        "type": event_type,
+        "created_at": now(),
+        "data": {
+            "batch_id": batch_id.to_string(),
+            "provider": provider,
+            "batch_reference": batch_reference,
+            "rechecked_items": rows.len(),
+            "newly_matched": newly_matched,
+            "still_missing": still_missing,
+            "amount_mismatch": amount_mismatches,
+            "currency_mismatch": currency_mismatches,
+            "ambiguous_payment": ambiguous,
+            "exception": exceptions,
+            "matched_total": matched_count,
+            "review_total": review_count,
+            "status": batch_status
+        }
+    }).to_string();
+    let event = Event {
+        id: uid("evt"), org: org.clone(), r#type: event_type.into(),
+        signature: sign(&secret, &event_body), body: event_body.clone(),
+    };
+    let payload: Value = serde_json::from_str(&event_body)
+        .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode settlement reprocessing event".into()))?;
+    sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, $3, $4, $5)")
+        .bind(&event.id).bind(&org).bind(event_type).bind(payload).bind(&event.signature)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist settlement reprocessing event".into()))?;
+    sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) select $1, organization_id, id, $2 from webhook_endpoints where organization_id = $3 and enabled = true and (cardinality(event_types) = 0 or $4 = any(event_types)) on conflict (endpoint_id, event_id) do nothing")
+        .bind(uuid::Uuid::new_v4()).bind(&event.id).bind(&org).bind(event_type)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not queue settlement reprocessing event".into()))?;
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'settlement.batch.reprocessed', 'settlement_batch', $3, $4)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(batch_id.to_string())
+        .bind(json!({
+            "rechecked_items": rows.len(), "newly_matched": newly_matched,
+            "still_missing": still_missing, "amount_mismatch": amount_mismatches,
+            "currency_mismatch": currency_mismatches, "ambiguous_payment": ambiguous,
+            "exception": exceptions, "matched_total": matched_count,
+            "review_total": review_count, "status": batch_status
+        }))
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit settlement reprocessing".into()))?;
+
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit settlement reprocessing".into()))?;
+    {
+        let mut store = a.lock();
+        store.touch("event", event.id.clone());
+        store.events.push(event);
+    }
+    a.flush().await;
+    ok(StatusCode::OK, json!({
+        "id": batch_id.to_string(),
+        "rechecked_items": rows.len(),
+        "newly_matched": newly_matched,
+        "matched_count": matched_count,
+        "review_count": review_count,
+        "status": batch_status
+    }))
+}
+
 async fn h_settlement_get(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Out {
     let org = { let store = a.lock(); auth(&store, &h)? };
     let db = a.db.as_ref().ok_or(ApiErr(
@@ -2080,6 +2227,7 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/reconciliation/:id/match", post(h_recon_match))
         .route("/v1/settlements", get(h_settlements).post(h_settlement_import))
+        .route("/v1/settlements/:id/reprocess", post(h_settlement_reprocess))
         .route("/v1/settlements/:id", get(h_settlement_get))
         .route("/v1/events", get(h_events))
         .route("/v1/audit-logs", get(h_audit_logs))
