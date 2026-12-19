@@ -936,8 +936,8 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
     // Claim the tenant-scoped idempotency key before processing. The unique
     // database key serializes requests even when multiple API instances run.
     if let (Some(db), Some(key)) = (&a.db, &idem) {
-        let inserted = sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state) values ($1, $2, $3, 'processing') on conflict (organization_id, idempotency_key) do nothing")
-            .bind(&org).bind(key).bind(&request_hash).execute(db).await
+        let inserted = sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state, payment_reference, amount_minor, currency) values ($1, $2, $3, 'processing', $4, $5, $6) on conflict (organization_id, idempotency_key) do nothing")
+            .bind(&org).bind(key).bind(&request_hash).bind(&b.reference).bind(b.amount).bind(&b.currency).execute(db).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not reserve idempotency key".into()))?
             .rows_affected() == 1;
         if !inserted {
@@ -1168,6 +1168,9 @@ async fn h_unknown_idempotency(State(a): State<App>, h: HeaderMap) -> Out {
         "select jsonb_build_object( \
             'idempotency_key', idempotency_key, \
             'request_hash_prefix', left(request_hash, 12), \
+            'payment_reference', payment_reference, \
+            'amount_minor', amount_minor, \
+            'currency', currency, \
             'created_at', created_at \
          ) from idempotency_keys \
          where organization_id = $1 and state = 'unknown' \
