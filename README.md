@@ -16,6 +16,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Exact-origin CORS allowlisting through `CORS_ALLOWED_ORIGINS` (disabled by default)
 - Invoice reconciliation with PostgreSQL-backed payment/invoice reads and transactional late-invoice matching
 - Currency-mismatch exceptions surfaced for manual review
+- Controlled manual matching for unmatched payments, with currency checks and transactional audit/event records
 - HMAC-SHA256 event signatures
 - Authenticated tenant-scoped webhook endpoint registration and listing
 - AES-256-GCM encryption for endpoint signing secrets (requires `WEBHOOK_ENCRYPTION_KEY`)
@@ -131,7 +132,7 @@ npm run dev
 
 The dashboard defaults to `http://localhost:8080` for the API. Set `VITE_API_URL` to override it. See [the integration quickstart](docs/quickstart.md) and [OpenAPI contract](docs/openapi.yaml).
 
-The dashboard is an early sandbox console. API-key lifecycle controls, least-privilege scopes, webhook endpoint management, and a read-only audit history page are implemented for PostgreSQL-backed sandbox accounts. The audit page records organisation creation, API-key creation/rotation/revocation, webhook endpoint configuration changes, and late payment reconciliation actions; it is not yet a complete compliance audit of every payment or settlement operation. The worker must be run as a separate process with the same database and encryption key as the API. Real user authentication, provider-side unknown-outcome resolution, and live payment-provider connections are not yet implemented.
+The dashboard is an early sandbox console. API-key lifecycle controls, least-privilege scopes, webhook endpoint management, and a read-only audit history page are implemented for PostgreSQL-backed sandbox accounts. The audit page records organisation creation, API-key creation/rotation/revocation, webhook endpoint configuration changes, automatic late-invoice reconciliation, and manual payment matching; it is not yet a complete compliance audit of every payment or settlement operation. The worker must be run as a separate process with the same database and encryption key as the API. Real user authentication, provider-side unknown-outcome resolution, and live payment-provider connections are not yet implemented.
 
 
 ### PostgreSQL integration checks
