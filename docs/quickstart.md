@@ -172,6 +172,15 @@ The response identifies matched payments and review outcomes: `missing_payment`,
 
 Use `GET /v1/settlements` to list recent batches and `GET /v1/settlements/{id}` for the batch and its individual line results. These endpoints require `settlements:read`. Importing a batch also records a signed `settlement.batch.imported` event and an audit entry in the same database transaction.
 
+When a payment arrives after its settlement statement, recheck unresolved lines without re-importing the batch:
+
+```bash
+curl -X POST http://localhost:8080/v1/settlements/YOUR_BATCH_ID/reprocess \
+  -H 'Authorization: Bearer YOUR_API_KEY'
+```
+
+Reprocessing only checks unresolved lines, updates the batch status and match counts, and records `settlement.batch.reprocessed` plus an audit entry transactionally. It never creates a second settlement batch.
+
 ## 10. Run the dashboard
 
 ```bash
