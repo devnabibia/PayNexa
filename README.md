@@ -53,7 +53,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 
 1. Replace generic JSON-record persistence with typed relational tables and database-enforced tenant isolation.
 2. Make payment creation and idempotency atomic under concurrent requests.
-3. Add durable webhook delivery, retries, signing verification examples, and delivery logs.
+3. Complete durable webhook delivery, retries, signing verification examples, and delivery logs. The database now has tenant-scoped endpoint and delivery-outbox tables; the HTTP delivery worker is not implemented yet.
 4. Add provider adapter interfaces with explicit sandbox/live modes and secure credential storage.
 5. Add settlement imports, reconciliation rules, exception workflows, and audit trails.
 6. Add a developer dashboard, organization management, API-key rotation, and usage analytics.
@@ -76,11 +76,11 @@ Built by **Nabibia Systems**.
 
 ## Financial data model
 
-Migration `0002_typed_financial_schema.sql` introduces the next-stage relational model while retaining the legacy `records` table for compatibility with the current prototype. It defines tenant-owned organizations and API keys, invoices, payments, provider attempts, idempotency records, webhook delivery state, provider accounts, an append-only ledger journal, and audit logs.
+Migration `0002_typed_financial_schema.sql` introduces the next-stage relational model while retaining the legacy `records` table for compatibility with the current prototype. It defines tenant-owned organizations and API keys, invoices, payments, provider attempts, idempotency records, webhook event state, tenant-scoped webhook endpoints and delivery outbox, provider accounts, an append-only ledger journal, and audit logs.
 
 All monetary values are stored as integer minor units (for example, cents) rather than floating-point numbers. Tenant-owned records carry an organization identifier, and key business references are unique within an organization. Provider credentials are represented as ciphertext bytes; the application must encrypt them with a managed key before live provider credentials are stored.
 
-**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service now rebuilds its in-memory read model from the typed organisation, key, invoice, payment, attempt, and idempotency tables, while still loading compatibility-only state from the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Webhook delivery is still not implemented. PostgreSQL integration tests verify balanced journals and reject updates/deletions of committed ledger headers and entries; full restart, failure-injection, and concurrent-payment tests remain required.
+**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service now rebuilds its in-memory read model from the typed organisation, key, invoice, payment, attempt, and idempotency tables, while still loading compatibility-only state from the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Webhook delivery is still not implemented. Migration `0005_webhook_outbox.sql` adds tenant-scoped HTTPS endpoint records and deduplicated per-endpoint delivery jobs, but application APIs, DNS/IP-based SSRF validation, encrypted-secret management, and the retrying HTTP worker remain outstanding. PostgreSQL integration tests verify balanced journals and reject updates/deletions of committed ledger headers and entries; full restart, failure-injection, and concurrent-payment tests remain required.
 
 ## Security and production-readiness gates
 
