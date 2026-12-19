@@ -25,7 +25,13 @@ paths:
     post:
       security: []
       summary: Create a sandbox organisation
-      description: Open sandbox onboarding only. Must be protected before production.
+      description: In-memory local development allows signup without an invite. PostgreSQL-backed deployments require PAYNEXA_SIGNUP_TOKEN and the matching X-PayNexa-Signup-Token header. This is an invite gate, not full user authentication.
+      parameters:
+        - in: header
+          name: X-PayNexa-Signup-Token
+          required: false
+          schema: { type: string, minLength: 32 }
+          description: Required when the API is connected to PostgreSQL.
       requestBody:
         required: true
         content:
