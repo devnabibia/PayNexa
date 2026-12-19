@@ -181,6 +181,17 @@ curl -X POST http://localhost:8080/v1/settlements/YOUR_BATCH_ID/reprocess \
 
 Reprocessing only checks unresolved lines, updates the batch status and match counts, and records `settlement.batch.reprocessed` plus an audit entry transactionally. It never creates a second settlement batch.
 
+To resolve an ambiguous or reference-mismatch line manually, select a successful payment ID from the same organisation and provide a reason. The provider, gross amount, and currency must still match; this action cannot override financial mismatches:
+
+```bash
+curl -X POST http://localhost:8080/v1/settlements/YOUR_BATCH_ID/items/YOUR_ITEM_ID/match \
+  -H 'Authorization: Bearer YOUR_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"payment_id":"PAYMENT_ID","reason":"Verified against provider settlement receipt"}'
+```
+
+Manual resolution records `settlement.item.manually_matched` and its audit record in the same transaction.
+
 ## 10. Run the dashboard
 
 ```bash
