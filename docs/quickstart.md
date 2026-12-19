@@ -33,7 +33,43 @@ curl http://localhost:8080/v1/providers \
   -H 'Authorization: Bearer YOUR_API_KEY'
 ```
 
-## 4. Create an invoice
+## 4. Manage API keys
+
+API key listing, creation, rotation, and revocation require PostgreSQL. The dashboard exposes the same controls under **API keys**. Full secrets are never retrievable after creation; only the prefix is shown in the key list.
+
+Create a separate key for an integration:
+
+```bash
+curl -X POST http://localhost:8080/v1/api-keys \
+  -H 'Authorization: Bearer YOUR_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"label":"Website integration"}'
+```
+
+List key metadata:
+
+```bash
+curl http://localhost:8080/v1/api-keys \
+  -H 'Authorization: Bearer YOUR_API_KEY'
+```
+
+Rotate a key using its ID from the list. The old key is revoked in the same transaction that creates the replacement:
+
+```bash
+curl -X POST http://localhost:8080/v1/api-keys/KEY_ID/rotate \
+  -H 'Authorization: Bearer YOUR_API_KEY'
+```
+
+Revoke a different key:
+
+```bash
+curl -X DELETE http://localhost:8080/v1/api-keys/KEY_ID \
+  -H 'Authorization: Bearer YOUR_API_KEY'
+```
+
+Copy newly returned credentials immediately and update every integration before removing the remaining valid access key. Do not revoke the key currently used by the dashboard; use **Rotate** for that key so the dashboard can switch to the replacement automatically.
+
+## 5. Create an invoice
 
 Amounts are integer minor units (for KES, cents):
 
@@ -44,7 +80,7 @@ curl -X POST http://localhost:8080/v1/invoices \
   -d '{"reference":"INV-1001","amount":250000,"customer":"Example customer"}'
 ```
 
-## 5. Initiate a sandbox payment
+## 6. Initiate a sandbox payment
 
 Use a unique idempotency key for each logical payment. Repeating the same key and same request returns the original payment; reusing that key with a different payload returns HTTP 409:
 
@@ -56,7 +92,7 @@ curl -X POST http://localhost:8080/v1/payments \
   -d '{"amount":250000,"currency":"KES","reference":"INV-1001","phone":"+254700000001","routing":{"prefer":["mpesa"],"failover":true}}'
 ```
 
-## 6. Read payments and reconciliation
+## 7. Read payments and reconciliation
 
 - `GET /v1/payments` — list tenant payments
 - `GET /v1/payments/{id}` — retrieve one payment
@@ -66,7 +102,7 @@ curl -X POST http://localhost:8080/v1/payments \
 
 All these endpoints require the bearer API key.
 
-## 7. Run the dashboard
+## 8. Run the dashboard
 
 ```bash
 cd dashboard
@@ -77,7 +113,7 @@ npm run dev
 
 Set `VITE_API_URL` to the API origin if it is not running on localhost:8080.
 
-## 7. Register a webhook endpoint
+## 9. Register a webhook endpoint
 
 PostgreSQL and a 32-byte encryption key are required. Set `WEBHOOK_ENCRYPTION_KEY` to 64 hexadecimal characters. Never commit the key.
 
@@ -100,7 +136,7 @@ The worker retries failed requests with bounded backoff. Endpoint verification a
 
 ## Production limitations
 
-Do not use this prototype to collect real customer funds. Before production, PayNexa still needs durable database-backed domain repositories, atomic cross-instance idempotency, credential rotation and revocation, authenticated organisation onboarding, outbound webhook delivery with retries, provider callback verification, live provider certification, observability, backup/restore testing, independent security review, and legal/regulatory review for each market. Use licensed payment providers and obtain required approvals before processing live transactions.
+Do not use this prototype to collect real customer funds. Before production, PayNexa still needs durable database-backed domain repositories, atomic cross-instance idempotency, authenticated organisation onboarding, outbound webhook delivery with retries, provider callback verification, live provider certification, observability, backup/restore testing, independent security review, and legal/regulatory review for each market. Use licensed payment providers and obtain required approvals before processing live transactions.
 
 
 ## Webhook delivery worker
