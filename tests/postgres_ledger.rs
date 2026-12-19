@@ -408,3 +408,53 @@ async fn postgres_api_keys_are_tenant_scoped_and_revocable() {
     .unwrap();
     assert!(!still_active, "revoked API key must no longer be active");
 }
+
+
+#[tokio::test]
+async fn postgres_api_key_rate_limit_is_shared_and_resets_each_minute() {
+    let Some(pool) = setup().await else {
+        eprintln!("DATABASE_URL is not configured; skipping PostgreSQL integration test");
+        return;
+    };
+    let org = create_org(&pool).await;
+    let key_hash = format!("rate_limit_test_{}", Uuid::new_v4().simple());
+
+    async fn consume(pool: &PgPool, key_hash: &str, limit: i32) -> bool {
+        let count: i32 = sqlx::query_scalar(
+            "insert into api_rate_limits (key_hash, window_started_at, request_count) \
+             values ($1, date_trunc('minute', now()), 1) \
+             on conflict (key_hash) do update set \
+               window_started_at = case \
+                 when api_rate_limits.window_started_at < date_trunc('minute', now()) \
+                 then date_trunc('minute', now()) else api_rate_limits.window_started_at end, \
+               request_count = case \
+                 when api_rate_limits.window_started_at < date_trunc('minute', now()) \
+                 then 1 else api_rate_limits.request_count + 1 end, \
+               updated_at = now() \
+             returning request_count"
+        )
+        .bind(key_hash)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        count <= limit
+    }
+
+    assert!(consume(&pool, &key_hash, 2).await, "first request should be allowed");
+    assert!(consume(&pool, &key_hash, 2).await, "second request should be allowed");
+    assert!(!consume(&pool, &key_hash, 2).await, "third request should be throttled");
+
+    sqlx::query("update api_rate_limits set window_started_at = now() - interval '2 minutes' where key_hash = $1")
+        .bind(&key_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(consume(&pool, &key_hash, 2).await, "request should be allowed after a new minute window");
+
+    let stored_org: String = sqlx::query_scalar("select id from organizations where id = $1")
+        .bind(&org)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_org, org);
+}
