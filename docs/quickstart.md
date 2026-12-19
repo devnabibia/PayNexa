@@ -14,15 +14,30 @@ The API listens on `http://localhost:8080`. Set `DATABASE_URL` to a PostgreSQL c
 
 ## 2. Create a sandbox organisation
 
-Organisation creation is currently open and intended only for local sandbox onboarding:
+In in-memory local development, organisation creation is open for convenience. When `DATABASE_URL` is configured, signup is disabled unless the operator sets an invite token of at least 32 characters:
+
+```bash
+export PAYNEXA_SIGNUP_TOKEN="$(openssl rand -hex 32)"
+```
+
+For PowerShell:
+
+```powershell
+$bytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+$env:PAYNEXA_SIGNUP_TOKEN = [Convert]::ToHexString($bytes).ToLower()
+```
+
+Then provide that token in the dashboard signup form, or send it as `X-PayNexa-Signup-Token`:
 
 ```bash
 curl -X POST http://localhost:8080/v1/organizations \
   -H 'Content-Type: application/json' \
+  -H 'X-PayNexa-Signup-Token: YOUR_INVITE_TOKEN' \
   -d '{"name":"Example SACCO"}'
 ```
 
-The response includes `org_id`, `api_key`, and `webhook_secret`. Save the API key immediately. Do not commit credentials or expose them in frontend production code.
+The response includes `org_id`, `api_key`, and `webhook_secret`. Save the API key immediately. Do not commit credentials or expose invite tokens in frontend production code. This shared invite-token gate is intended for controlled sandbox access; production onboarding still needs real user authentication, approval workflows, and abuse monitoring.
 
 ## 3. Make an authenticated request
 
