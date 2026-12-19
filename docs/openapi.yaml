@@ -153,8 +153,9 @@ paths:
       parameters:
         - in: header
           name: Idempotency-Key
-          required: false
-          schema: { type: string, maxLength: 200 }
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+          description: Required when PostgreSQL is configured; completed requests with the same key and payload replay the stored response.
       requestBody:
         required: true
         content:
