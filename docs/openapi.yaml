@@ -139,6 +139,17 @@ paths:
       summary: List generated signed event records
       responses:
         '200': { description: Event records }
+  /v1/webhooks/{id}/deliveries:
+    get:
+      summary: List recent delivery attempts for an organisation-owned endpoint
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Up to 100 most recent delivery records }
+        '404': { description: Endpoint not found for this organisation }
   /v1/webhooks/{id}:
     patch:
       summary: Enable or disable a webhook endpoint
