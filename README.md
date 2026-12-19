@@ -80,7 +80,7 @@ Migration `0002_typed_financial_schema.sql` introduces the next-stage relational
 
 All monetary values are stored as integer minor units (for example, cents) rather than floating-point numbers. Tenant-owned records carry an organization identifier, and key business references are unique within an organization. Provider credentials are represented as ciphertext bytes; the application must encrypt them with a managed key before live provider credentials are stored.
 
-**Migration status:** this schema is a database foundation, not yet the active persistence path for the HTTP handlers. The current handlers still read and write the legacy JSONB `records` table. Do not treat the typed tables as live until the application repository layer has been migrated and integration-tested.
+**Migration status:** typed persistence is now active for new organisation/API-key creation, invoice creation, payment records, and tenant-scoped idempotency responses. The legacy JSONB `records` table remains in use for compatibility and for other domain state. Payment attempts, invoice balance updates during reconciliation, webhook delivery, and ledger posting are not yet fully migrated to atomic typed-table workflows. PostgreSQL integration tests and a production migration/backfill are still required.
 
 ## Security and production-readiness gates
 
@@ -88,8 +88,8 @@ Before any live-money integration:
 - Replace prototype organization creation with an authenticated onboarding and approval process.
 - Hash API keys at rest, support scoped keys, rotation, revocation, and last-used tracking.
 - Enforce tenant ownership in every query; add PostgreSQL row-level security as defence in depth.
-- Move idempotency into a database transaction with a unique tenant-scoped key; the current prototype detects payload mismatches but remains process-local and is not safe for concurrent multi-instance production use.
-- Use database transactions and unique constraints for payment creation, idempotency, invoice updates, and ledger posting.
+- Complete database-transactional payment processing, including invoice balance updates, provider attempts, ledger entries, and recovery of abandoned idempotency reservations. The API now claims tenant-scoped idempotency keys in PostgreSQL and stores payment responses, but this is an intermediate migration stage.
+- Extend the current PostgreSQL payment transaction to include invoice reconciliation, provider attempts, and balanced ledger postings.
 - Never mark a payment successful based only on a client request. Confirm provider status using authenticated callbacks or provider-side status queries.
 - Encrypt provider secrets using a managed KMS or equivalent; never log credentials or sensitive payment data.
 - Add webhook destination verification, SSRF protections, bounded retries with backoff, delivery timeouts, and replay protection.
