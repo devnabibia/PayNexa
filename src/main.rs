@@ -1947,6 +1947,82 @@ mod tests {
             .bind(&org).execute(&db).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn postgres_manual_reconciliation_is_tenant_scoped_and_currency_safe() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let db = PgPoolOptions::new().max_connections(1).connect(&database_url).await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+
+        let org = format!("manual-recon-test-{}", uuid::Uuid::new_v4());
+        let invoice_id = format!("inv-manual-{}", uuid::Uuid::new_v4());
+        let mismatch_invoice_id = format!("inv-currency-{}", uuid::Uuid::new_v4());
+        let payment_id = format!("pay-manual-{}", uuid::Uuid::new_v4());
+        let mismatch_payment_id = format!("pay-currency-{}", uuid::Uuid::new_v4());
+        let invoice_reference = format!("CORRECT-INV-{}", uuid::Uuid::new_v4());
+        let mismatch_reference = format!("USD-INV-{}", uuid::Uuid::new_v4());
+
+        sqlx::query("insert into organizations (id, name) values ($1, 'Manual reconciliation tenant')")
+            .bind(&org).execute(&db).await.unwrap();
+        sqlx::query("insert into invoices (id, organization_id, reference, amount_minor, amount_paid_minor, currency, status) values ($1, $2, $3, 1000, 0, 'KES', 'open'), ($4, $5, $6, 800, 0, 'USD', 'open')")
+            .bind(&invoice_id).bind(&org).bind(&invoice_reference)
+            .bind(&mismatch_invoice_id).bind(&org).bind(&mismatch_reference)
+            .execute(&db).await.unwrap();
+        sqlx::query("insert into payments (id, organization_id, amount_minor, currency, reference, provider, status, reconciliation_status) values ($1, $2, 600, 'KES', 'WRONG-ORDER-REF', 'mpesa', 'succeeded', 'unmatched'), ($3, $4, 800, 'KES', 'USD-ORDER-REF', 'mpesa', 'succeeded', 'unmatched')")
+            .bind(&payment_id).bind(&org).bind(&mismatch_payment_id).bind(&org)
+            .execute(&db).await.unwrap();
+
+        let token = "nc_test_manual_reconciliation";
+        let mut store = Store::default();
+        store.keys.insert(hash(token), org.clone());
+        store.orgs.insert(org.clone(), Org { name: "Manual reconciliation tenant".into(), secret: "manual-reconciliation-secret".into() });
+        let app = App { store: Arc::new(Mutex::new(store)), db: Some(db.clone()) };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+
+        let (status, Json(body)) = h_recon_match(
+            State(app.clone()), headers.clone(), Path(payment_id.clone()),
+            Json(ManualMatchRequest { invoice_reference: invoice_reference.clone() }),
+        ).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["reconciliation"], "partial");
+        assert_eq!(body["invoice_paid_minor"], 600);
+
+        let invoice_paid: i64 = sqlx::query_scalar("select amount_paid_minor from invoices where id = $1")
+            .bind(&invoice_id).fetch_one(&db).await.unwrap();
+        assert_eq!(invoice_paid, 600);
+        let payment_state: (String, String) = sqlx::query_as("select reconciliation_status, invoice_id from payments where id = $1")
+            .bind(&payment_id).fetch_one(&db).await.unwrap();
+        assert_eq!(payment_state.0, "partial");
+        assert_eq!(payment_state.1, invoice_id);
+
+        let mismatch = h_recon_match(
+            State(app.clone()), headers.clone(), Path(mismatch_payment_id.clone()),
+            Json(ManualMatchRequest { invoice_reference: mismatch_reference.clone() }),
+        ).await;
+        assert!(matches!(mismatch, Err(ApiErr(StatusCode::CONFLICT, _))));
+        let unchanged: (String, i64) = sqlx::query_as("select reconciliation_status, amount_paid_minor from payments p join invoices i on i.organization_id=p.organization_id and i.reference=$2 where p.id=$1")
+            .bind(&mismatch_payment_id).bind(&mismatch_reference).fetch_one(&db).await.unwrap();
+        assert_eq!(unchanged, ("unmatched".to_string(), 0));
+
+        let repeated = h_recon_match(
+            State(app.clone()), headers.clone(), Path(payment_id.clone()),
+            Json(ManualMatchRequest { invoice_reference: invoice_reference.clone() }),
+        ).await;
+        assert!(matches!(repeated, Err(ApiErr(StatusCode::CONFLICT, _))));
+
+        let event_count: i64 = sqlx::query_scalar("select count(*) from webhook_events where organization_id=$1 and event_type='payment.reconciled'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(event_count, 1);
+        let audit_count: i64 = sqlx::query_scalar("select count(*) from audit_logs where organization_id=$1 and action='payment.manually_reconciled'")
+            .bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(audit_count, 1);
+
+        sqlx::query("delete from organizations where id=$1")
+            .bind(&org).execute(&db).await.unwrap();
+    }
+
     #[test]
     fn webhook_url_requires_public_https_destination() {
         assert!(valid_webhook_url("http://example.com/hook").is_err());
