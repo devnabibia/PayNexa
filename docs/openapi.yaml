@@ -66,7 +66,7 @@ paths:
                   uniqueItems: true
                   items:
                     type: string
-                    enum: ['*', api_keys:read, api_keys:write, payments:read, payments:write, invoices:read, invoices:write, providers:read, providers:write, reconciliation:read, reconciliation:write, events:read, webhooks:read, webhooks:write, audit_logs:read]
+                    enum: ['*', api_keys:read, api_keys:write, payments:read, payments:write, invoices:read, invoices:write, providers:read, providers:write, reconciliation:read, reconciliation:write, events:read, webhooks:read, webhooks:write, audit_logs:read, settlements:read, settlements:write]
                   description: Omit or provide an empty array for full sandbox access; otherwise grant only the listed permissions.
       responses:
         '201': { description: API key created and returned once with its scopes }
@@ -105,6 +105,57 @@ paths:
         '200': { description: Tenant-scoped audit event history }
         '403': { description: API key does not include audit_logs:read }
         '503': { description: PostgreSQL is required for audit history }
+  /v1/settlements:
+    get:
+      summary: List recent provider settlement batches
+      description: Returns up to 100 most recent settlement batches for this organisation. Requires settlements:read.
+      responses:
+        '200': { description: Tenant-scoped settlement batch summaries }
+        '503': { description: PostgreSQL is required for settlement history }
+    post:
+      summary: Import and match a provider settlement batch
+      description: Imports 1-1000 line items, validates gross minus fee equals net, matches provider references against successful payments, and stores the batch, audit record, and signed webhook event in one transaction.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [provider, batch_reference, currency, items]
+              properties:
+                provider: { type: string, enum: [mpesa, airtel, card] }
+                batch_reference: { type: string, minLength: 1, maxLength: 120 }
+                currency: { type: string, pattern: '^[A-Z]{3}$' }
+                settlement_date: { type: string, pattern: '^\\d{4}-\\d{2}-\\d{2}$' }
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items:
+                    type: object
+                    required: [provider_reference, gross_amount_minor, fee_amount_minor, net_amount_minor]
+                    properties:
+                      provider_reference: { type: string, minLength: 1, maxLength: 160 }
+                      gross_amount_minor: { type: integer, minimum: 1 }
+                      fee_amount_minor: { type: integer, minimum: 0 }
+                      net_amount_minor: { type: integer, minimum: 0 }
+                      currency: { type: string, pattern: '^[A-Z]{3}$' }
+      responses:
+        '201': { description: Settlement batch imported and line-level match results returned }
+        '400': { description: Invalid provider, currency, date, duplicate reference, or amount arithmetic }
+        '409': { description: Batch or provider transaction was already imported }
+        '503': { description: PostgreSQL or organisation signing secret unavailable }
+  /v1/settlements/{id}:
+    get:
+      summary: Retrieve settlement batch details and line-level match results
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Batch details and settlement item statuses }
+        '404': { description: Settlement batch not found for this organisation }
   /v1/providers:
     get:
       summary: List provider adapter health
