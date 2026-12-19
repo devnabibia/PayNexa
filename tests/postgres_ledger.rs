@@ -357,6 +357,27 @@ async fn postgres_api_keys_are_tenant_scoped_and_revocable() {
     .unwrap();
     assert_eq!(stored_scopes, vec!["*".to_string()], "legacy/default keys keep full access");
 
+    let restricted_id = Uuid::new_v4();
+    let restricted_hash = format!("test_restricted_key_hash_{}", Uuid::new_v4().simple());
+    let restricted_scopes = vec!["payments:read".to_string(), "payments:write".to_string()];
+    sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label, scopes) values ($1, $2, $3, 'nc_test_restrict', 'read-only integration', $4)")
+        .bind(restricted_id)
+        .bind(&org)
+        .bind(&restricted_hash)
+        .bind(&restricted_scopes)
+        .execute(&pool)
+        .await
+        .expect("create restricted API key");
+    let stored_restricted_scopes: Vec<String> = sqlx::query_scalar(
+        "select scopes from api_keys where id = $1 and organization_id = $2"
+    )
+    .bind(restricted_id)
+    .bind(&org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_restricted_scopes, restricted_scopes, "restricted scopes should persist exactly");
+
     let cross_tenant_revoke: Option<String> = sqlx::query_scalar(
         "update api_keys set revoked_at = now() where id = $1 and organization_id = $2 and revoked_at is null returning key_hash"
     )
