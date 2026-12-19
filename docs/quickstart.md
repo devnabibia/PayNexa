@@ -61,7 +61,7 @@ curl -X POST http://localhost:8080/v1/api-keys \
   -d '{"label":"Website integration","scopes":["payments:read","payments:write"]}'
 ```
 
-An empty or omitted `scopes` array grants all sandbox permissions. For least privilege, specify only the permissions the integration needs, such as `payments:read` and `payments:write`. The available scopes are `payments:read/write`, `invoices:read/write`, `providers:read/write`, `reconciliation:read/write`, `events:read`, `webhooks:read/write`, and `api_keys:read/write`. A restricted key cannot access routes outside its granted permissions.
+An empty or omitted `scopes` array grants all sandbox permissions. For least privilege, specify only the permissions the integration needs, such as `payments:read` and `payments:write`. The available scopes are `payments:read/write`, `invoices:read/write`, `providers:read/write`, `reconciliation:read/write`, `events:read`, `webhooks:read/write`, `api_keys:read/write`, and `audit_logs:read`. A restricted key cannot access routes outside its granted permissions.
 
 List key metadata:
 
@@ -86,7 +86,18 @@ curl -X DELETE http://localhost:8080/v1/api-keys/KEY_ID \
 
 Copy newly returned credentials immediately and update every integration before removing the remaining valid access key. Do not revoke the key currently used by the dashboard; use **Rotate** for that key so the dashboard can switch to the replacement automatically.
 
-## 5. Create an invoice
+## 5. Review audit history
+
+The dashboard's **Audit logs** page and the read-only API endpoint show recent organisation setup, API-key lifecycle, and webhook configuration changes. The endpoint returns the latest 100 events and requires the `audit_logs:read` permission:
+
+```bash
+curl http://localhost:8080/v1/audit-logs \
+  -H 'Authorization: Bearer YOUR_API_KEY'
+```
+
+This is a control-plane audit trail, not yet a complete record of every payment, settlement, or user action.
+
+## 6. Create an invoice
 
 Amounts are integer minor units (for KES, cents):
 
