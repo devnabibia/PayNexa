@@ -909,6 +909,22 @@ mod tests {
     }
 
     #[test]
+    fn webhook_url_requires_public_https_destination() {
+        assert!(valid_webhook_url("http://example.com/hook").is_err());
+        assert!(valid_webhook_url("https://localhost/hook").is_err());
+        assert!(valid_webhook_url("https://127.0.0.1/hook").is_err());
+        assert!(valid_webhook_url("https://10.0.0.8/hook").is_err());
+        assert!(valid_webhook_url("https://user:pass@example.com/hook").is_err());
+        assert!(valid_webhook_url("https://example.com/hook#fragment").is_err());
+        assert!(valid_webhook_url("https://hooks.example.com/payments").is_ok());
+    }
+    #[test]
+    fn webhook_url_rejects_local_metadata_hosts() {
+        assert!(valid_webhook_url("https://metadata.google.internal/computeMetadata").is_err());
+        assert!(valid_webhook_url("https://service.local/hook").is_err());
+    }
+
+    #[test]
     fn routes_to_first_provider_by_default() {
         let (mut s, o) = setup();
         let p = pay(&mut s, &o, req(100, None, "+254700000001"), None).unwrap();
