@@ -21,6 +21,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - PostgreSQL outbox fan-out for payment events
 - Standalone webhook worker with signed delivery, DNS resolution/IP pinning, redirect blocking, timeouts, and exponential retries
 - Dashboard controls to enable, disable, delete endpoints, and rotate signing secrets
+- Tenant-scoped API key listing, creation, one-time rotation, and revocation; plaintext keys are hashed at rest
 - Optional PostgreSQL persistence
 
 ## Run locally
@@ -46,6 +47,9 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 |---|---|---|
 | GET | `/health` | Health check |
 | POST | `/v1/organizations` | Create an organization and issue credentials |
+| GET / POST | `/v1/api-keys` | List key metadata and create a key |
+| POST | `/v1/api-keys/:id/rotate` | Replace a key and revoke the old one atomically |
+| DELETE | `/v1/api-keys/:id` | Revoke an API key |
 | GET | `/v1/providers` | List available sandbox providers |
 | POST | `/v1/providers/:id/health` | Set sandbox provider availability |
 | POST / GET | `/v1/invoices` | Create and list invoices |
@@ -64,7 +68,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 3. Complete webhook production hardening: endpoint ownership verification, receiver-side replay protection, operational delivery logs, and a managed worker deployment. Endpoint registration, encrypted secret storage, transactional payment-event fan-out, DNS-pinned SSRF checks, signed delivery, and bounded retries are implemented in code.
 4. Add provider adapter interfaces with explicit sandbox/live modes and secure credential storage.
 5. Add settlement imports, reconciliation rules, exception workflows, and audit trails.
-6. Add a developer dashboard, organization management, API-key rotation, and usage analytics.
+6. Extend the developer dashboard with authenticated organisation administration, scoped API keys, and usage analytics.
 7. Add regulated-provider integrations only through approved commercial and compliance arrangements.
 
 ## Development
@@ -88,13 +92,13 @@ Migration `0002_typed_financial_schema.sql` introduces the next-stage relational
 
 All monetary values are stored as integer minor units (for example, cents) rather than floating-point numbers. Tenant-owned records carry an organization identifier, and key business references are unique within an organization. Provider credentials are represented as ciphertext bytes; the application must encrypt them with a managed key before live provider credentials are stored.
 
-**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service rebuilds its in-memory read model from typed tables while retaining compatibility-only state in the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, webhook event/outbox insertion, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Migration `0005_webhook_outbox.sql` adds tenant-scoped HTTPS endpoints and deduplicated delivery jobs. Endpoint registration, AES-256-GCM secret encryption, signing-secret rotation, payment-event fan-out, DNS resolution/IP pinning, redirect blocking, signed HTTP delivery, bounded retries, delivery history, and dashboard lifecycle controls are implemented. Endpoint ownership verification, receiver-side replay protection, and production worker deployment remain outstanding. PostgreSQL integration tests verify ledger invariants, immutability, tenant-scoped webhook records, and queue row-locking semantics; full restart, failure-injection, and concurrent-payment tests remain required.
+**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service rebuilds its in-memory read model from typed tables while retaining compatibility-only state in the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, webhook event/outbox insertion, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Migration `0005_webhook_outbox.sql` adds tenant-scoped HTTPS endpoints and deduplicated delivery jobs. Endpoint registration, AES-256-GCM secret encryption, signing-secret rotation, payment-event fan-out, DNS resolution/IP pinning, redirect blocking, signed HTTP delivery, bounded retries, delivery history, and dashboard lifecycle controls are implemented. Endpoint ownership verification, receiver-side replay protection, and production worker deployment remain outstanding. PostgreSQL integration tests verify ledger invariants, immutability, tenant-scoped webhook records and API-key revocation, and queue row-locking semantics; full restart, failure-injection, and concurrent-payment tests remain required.
 
 ## Security and production-readiness gates
 
 Before any live-money integration:
 - Replace prototype organization creation with an authenticated onboarding and approval process.
-- Hash API keys at rest, support scoped keys, rotation, revocation, and last-used tracking.
+- Add scoped API permissions and reliable last-used tracking; API key hashing, tenant-scoped listing, rotation, and revocation are implemented in the sandbox.
 - Enforce tenant ownership in every query; add PostgreSQL row-level security as defence in depth.
 - Complete database-transactional payment processing across provider execution, in-memory state, and compatibility writes. The typed PostgreSQL transaction now includes invoice reconciliation, provider attempts, balanced ledger postings, and idempotency response completion, but abandoned reservations, failure recovery, and concurrent payment behavior still need dedicated integration tests.
 - Never mark a payment successful based only on a client request. Confirm provider status using authenticated callbacks or provider-side status queries.
@@ -108,7 +112,7 @@ The ledger schema enforces balanced double-entry postings at transaction commit 
 
 ## Dashboard
 
-A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, reconciliation, and API-key display.
+A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, reconciliation, and API-key creation, rotation, and revocation.
 
 ```bash
 cd dashboard
@@ -119,7 +123,7 @@ npm run dev
 
 The dashboard defaults to `http://localhost:8080` for the API. Set `VITE_API_URL` to override it. See [the integration quickstart](docs/quickstart.md) and [OpenAPI contract](docs/openapi.yaml).
 
-The dashboard is an early sandbox console. Webhook endpoint management is available in the Webhooks page. The worker must be run as a separate process with the same database and encryption key as the API. Production-grade key management and real payment-provider connections are not yet implemented.
+The dashboard is an early sandbox console. Webhook endpoint management is available in the Webhooks page. The worker must be run as a separate process with the same database and encryption key as the API. API key lifecycle controls are implemented for PostgreSQL-backed sandbox accounts. Scoped permissions, authenticated organisation onboarding, and real payment-provider connections are not yet implemented.
 
 
 ### PostgreSQL integration checks
