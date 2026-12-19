@@ -1558,6 +1558,69 @@ mod tests {
             .bind(&org_one).bind(&org_two).execute(&db).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn postgres_financial_reads_are_tenant_scoped_and_durable() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let db = PgPoolOptions::new().max_connections(1).connect(&database_url).await.unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+
+        let org_one = format!("read-test-{}", uuid::Uuid::new_v4());
+        let org_two = format!("read-test-{}", uuid::Uuid::new_v4());
+        let invoice_one = format!("inv-read-{}", uuid::Uuid::new_v4());
+        let invoice_two = format!("inv-read-{}", uuid::Uuid::new_v4());
+        let payment_one = format!("pay-read-{}", uuid::Uuid::new_v4());
+        let payment_two = format!("pay-read-{}", uuid::Uuid::new_v4());
+
+        sqlx::query("insert into organizations (id, name) values ($1, 'Read tenant one'), ($2, 'Read tenant two')")
+            .bind(&org_one).bind(&org_two).execute(&db).await.unwrap();
+        sqlx::query("insert into invoices (id, organization_id, reference, amount_minor, amount_paid_minor, status) values ($1, $2, 'INV-ONE', 500, 500, 'paid'), ($3, $4, 'INV-TWO', 900, 0, 'open')")
+            .bind(&invoice_one).bind(&org_one).bind(&invoice_two).bind(&org_two)
+            .execute(&db).await.unwrap();
+        sqlx::query("insert into payments (id, organization_id, invoice_id, amount_minor, currency, reference, provider, provider_reference, status, reconciliation_status) values ($1, $2, $3, 500, 'KES', 'ORDER-ONE', 'mpesa', 'MP-ONE', 'succeeded', 'matched'), ($4, $5, $6, 900, 'KES', 'ORDER-TWO', 'airtel', 'AM-TWO', 'succeeded', 'unmatched')")
+            .bind(&payment_one).bind(&org_one).bind(&invoice_one)
+            .bind(&payment_two).bind(&org_two).bind(&invoice_two)
+            .execute(&db).await.unwrap();
+        sqlx::query("insert into payment_attempts (id, payment_id, organization_id, provider, status, provider_reference) values ($1, $2, $3, 'mpesa', 'succeeded', 'MP-ONE')")
+            .bind(uuid::Uuid::new_v4()).bind(&payment_one).bind(&org_one)
+            .execute(&db).await.unwrap();
+
+        let token = "nc_test_financial_read_test";
+        let mut store = Store::default();
+        store.keys.insert(hash(token), org_one.clone());
+        let app = App { store: Arc::new(Mutex::new(store)), db: Some(db.clone()) };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+
+        let (invoice_status, Json(invoice_body)) = h_inv_list(State(app.clone()), headers.clone()).await.unwrap();
+        assert_eq!(invoice_status, StatusCode::OK);
+        let invoices = invoice_body.as_array().expect("invoice response should be an array");
+        assert_eq!(invoices.len(), 1);
+        assert_eq!(invoices[0]["reference"], "INV-ONE");
+
+        let (payment_status, Json(payment_body)) = h_pay_list(State(app.clone()), headers.clone()).await.unwrap();
+        assert_eq!(payment_status, StatusCode::OK);
+        let payments = payment_body.as_array().expect("payment response should be an array");
+        assert_eq!(payments.len(), 1);
+        assert_eq!(payments[0]["id"], payment_one);
+        assert_eq!(payments[0]["attempts"].as_array().unwrap().len(), 1);
+
+        let (detail_status, Json(detail_body)) = h_pay_get(State(app.clone()), headers.clone(), Path(payment_one.clone())).await.unwrap();
+        assert_eq!(detail_status, StatusCode::OK);
+        assert_eq!(detail_body["reference"], "ORDER-ONE");
+
+        let hidden = h_pay_get(State(app.clone()), headers.clone(), Path(payment_two.clone())).await;
+        assert!(matches!(hidden, Err(ApiErr(StatusCode::NOT_FOUND, _))));
+
+        let (_, Json(reconciliation)) = h_recon(State(app.clone()), headers.clone()).await.unwrap();
+        assert_eq!(reconciliation["matched"], 1);
+        assert_eq!(reconciliation["unmatched"], 0);
+
+        sqlx::query("delete from organizations where id in ($1, $2)")
+            .bind(&org_one).bind(&org_two).execute(&db).await.unwrap();
+    }
+
     #[test]
     fn webhook_url_requires_public_https_destination() {
         assert!(valid_webhook_url("http://example.com/hook").is_err());
