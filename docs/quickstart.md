@@ -113,6 +113,9 @@ curl -X POST http://localhost:8080/v1/payments \
 
 ## 7. Read payments and reconciliation
 
+- `GET /v1/idempotency/unknown` — list tenant-scoped payment requests whose provider outcome could not be confirmed after persistence failure. This requires the `reconciliation:read` scope. Check each idempotency key with the provider before taking any manual action; PayNexa will not automatically retry it.
+
+
 - `GET /v1/payments` — list tenant payments
 - `GET /v1/payments/{id}` — retrieve one payment
 - `GET /v1/reconciliation` — reconciliation counts and provider performance
