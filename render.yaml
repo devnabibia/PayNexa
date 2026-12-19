@@ -17,6 +17,10 @@ services:
           property: connectionString
       - key: WEBHOOK_ENCRYPTION_KEY
         sync: false
+      - key: PAYNEXA_SIGNUP_TOKEN
+        sync: false
+      - key: PAYNEXA_RATE_LIMIT_PER_MINUTE
+        value: "120"
 
   - type: web
     name: paynexa-dashboard
