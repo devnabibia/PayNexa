@@ -144,7 +144,35 @@ curl -X POST http://localhost:8080/v1/payments \
 
 All these endpoints require the bearer API key.
 
-## 9. Run the dashboard
+## 9. Import a provider settlement batch
+
+Settlement imports require PostgreSQL and an API key with `settlements:write`. Each line contains the provider transaction reference and amounts in minor units. Gross minus fee must equal net. PayNexa matches the provider reference against successful payments for the same organisation and provider.
+
+```bash
+curl http://localhost:8080/v1/settlements \
+  -H 'Authorization: Bearer YOUR_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "provider":"mpesa",
+    "batch_reference":"MPESA-SETTLEMENT-2026-12-18",
+    "currency":"KES",
+    "settlement_date":"2026-12-18",
+    "items":[
+      {
+        "provider_reference":"QWERTY123",
+        "gross_amount_minor":250000,
+        "fee_amount_minor":2500,
+        "net_amount_minor":247500
+      }
+    ]
+  }'
+```
+
+The response identifies matched payments and review outcomes: `missing_payment`, `ambiguous_payment`, `amount_mismatch`, `currency_mismatch`, or `exception`. Re-importing a batch or reusing a provider reference is rejected to prevent duplicate settlement entries.
+
+Use `GET /v1/settlements` to list recent batches and `GET /v1/settlements/{id}` for the batch and its individual line results. These endpoints require `settlements:read`. Importing a batch also records a signed `settlement.batch.imported` event and an audit entry in the same database transaction.
+
+## 10. Run the dashboard
 
 ```bash
 cd dashboard
@@ -155,7 +183,7 @@ npm run dev
 
 Set `VITE_API_URL` to the API origin if it is not running on localhost:8080.
 
-## 10. Register a webhook endpoint
+## 11. Register a webhook endpoint
 
 PostgreSQL and a 32-byte encryption key are required. Set `WEBHOOK_ENCRYPTION_KEY` to 64 hexadecimal characters. Never commit the key.
 
