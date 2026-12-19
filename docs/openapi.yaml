@@ -145,6 +145,33 @@ paths:
         '400': { description: Invalid provider, currency, date, duplicate reference, or amount arithmetic }
         '409': { description: Batch or provider transaction was already imported }
         '503': { description: PostgreSQL or organisation signing secret unavailable }
+  /v1/settlements/{id}/items/{item_id}/match:
+    post:
+      summary: Manually resolve an unmatched settlement line
+      description: Links the line to a successful payment from the same organisation only when provider, currency, and gross amount agree. Requires a reason and records a signed event plus an audit entry in the same transaction.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: path
+          name: item_id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [payment_id, reason]
+              properties:
+                payment_id: { type: string, minLength: 1, maxLength: 160 }
+                reason: { type: string, minLength: 6, maxLength: 500 }
+      responses:
+        '200': { description: Settlement line manually matched and batch totals updated }
+        '404': { description: Settlement batch, item, or organisation payment not found }
+        '409': { description: Provider, status, amount, currency, or duplicate-link conflict }
   /v1/settlements/{id}/reprocess:
     post:
       summary: Recheck unresolved settlement lines against newly recorded payments
