@@ -43,8 +43,10 @@ Create a separate key for an integration:
 curl -X POST http://localhost:8080/v1/api-keys \
   -H 'Authorization: Bearer YOUR_API_KEY' \
   -H 'Content-Type: application/json' \
-  -d '{"label":"Website integration"}'
+  -d '{"label":"Website integration","scopes":["payments:read","payments:write"]}'
 ```
+
+An empty or omitted `scopes` array grants all sandbox permissions. For least privilege, specify only the permissions the integration needs, such as `payments:read` and `payments:write`. The available scopes are `payments:read/write`, `invoices:read/write`, `providers:read/write`, `reconciliation:read/write`, `events:read`, `webhooks:read/write`, and `api_keys:read/write`. A restricted key cannot access routes outside its granted permissions.
 
 List key metadata:
 
