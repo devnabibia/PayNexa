@@ -175,3 +175,70 @@ async fn postgres_rejects_mutation_of_committed_ledger_records() {
         "committed ledger transaction unexpectedly allowed deletion"
     );
 }
+
+
+#[tokio::test]
+async fn postgres_webhook_outbox_is_tenant_scoped_and_deduplicated() {
+    let Some(pool) = setup().await else {
+        eprintln!("DATABASE_URL is not configured; skipping PostgreSQL integration test");
+        return;
+    };
+    let org = create_org(&pool).await;
+    let endpoint_id = Uuid::new_v4();
+    let event_id = format!("webhook_test_{}", Uuid::new_v4().simple());
+    let delivery_id = Uuid::new_v4();
+
+    sqlx::query("insert into webhook_endpoints (id, organization_id, url, secret_ciphertext, description) values ($1, $2, 'https://hooks.example.test/paynexa', $3, 'integration test')")
+        .bind(endpoint_id)
+        .bind(&org)
+        .bind(vec![1_u8, 2, 3, 4])
+        .execute(&pool)
+        .await
+        .expect("create tenant webhook endpoint");
+
+    sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, 'payment.succeeded', '{}'::jsonb, 'test-signature')")
+        .bind(&event_id)
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .expect("create webhook event");
+
+    sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) values ($1, $2, $3, $4)")
+        .bind(delivery_id)
+        .bind(&org)
+        .bind(endpoint_id)
+        .bind(&event_id)
+        .execute(&pool)
+        .await
+        .expect("enqueue webhook delivery");
+
+    let duplicate = sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) values ($1, $2, $3, $4)")
+        .bind(Uuid::new_v4())
+        .bind(&org)
+        .bind(endpoint_id)
+        .bind(&event_id)
+        .execute(&pool)
+        .await;
+    assert!(duplicate.is_err(), "duplicate endpoint/event delivery was accepted");
+
+    let insecure_url = sqlx::query("insert into webhook_endpoints (id, organization_id, url, secret_ciphertext) values ($1, $2, 'http://hooks.example.test/paynexa', $3)")
+        .bind(Uuid::new_v4())
+        .bind(&org)
+        .bind(vec![9_u8])
+        .execute(&pool)
+        .await;
+    assert!(insecure_url.is_err(), "non-HTTPS webhook URL was accepted");
+
+    let other_org = create_org(&pool).await;
+    let cross_tenant = sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) values ($1, $2, $3, $4)")
+        .bind(Uuid::new_v4())
+        .bind(&other_org)
+        .bind(endpoint_id)
+        .bind(&event_id)
+        .execute(&pool)
+        .await;
+    assert!(
+        cross_tenant.is_err(),
+        "cross-tenant webhook endpoint reference was accepted"
+    );
+}
