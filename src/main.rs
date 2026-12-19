@@ -1317,6 +1317,10 @@ async fn h_recon_run(State(a): State<App>, h: HeaderMap) -> Out {
         ).bind(&org).fetch_all(&mut *tx).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load payments for reconciliation".into()))?;
 
+        if !rows.is_empty() && secret.is_empty() {
+            return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "organisation event-signing secret is unavailable; reconciliation was not applied".into()));
+        }
+
         let mut invoice_totals: HashMap<String, (i64, i64, String)> = HashMap::new();
         let mut payment_updates: Vec<(String, String, String, String)> = Vec::new();
         for (payment_id, reference, payment_amount, payment_currency, invoice_id, invoice_amount, invoice_paid, invoice_currency) in &rows {
@@ -1356,23 +1360,21 @@ async fn h_recon_run(State(a): State<App>, h: HeaderMap) -> Out {
                 "created_at": now(),
                 "data": { "id": payment_id, "reconciliation": state, "invoice": reference }
             }).to_string();
-            if !secret.is_empty() {
-                let event = Event {
-                    id: uid("evt"), org: org.clone(), r#type: event_type.into(),
-                    signature: sign(&secret, &body), body: body.clone(),
-                };
-                let payload: Value = serde_json::from_str(&body)
-                    .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode reconciliation event".into()))?;
-                sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, $3, $4, $5) on conflict (id) do nothing")
-                    .bind(&event.id).bind(&org).bind(event_type).bind(payload).bind(&event.signature)
-                    .execute(&mut *tx).await
-                    .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist reconciliation event".into()))?;
-                sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) select $1, organization_id, id, $2 from webhook_endpoints where organization_id = $3 and enabled = true and (cardinality(event_types) = 0 or $4 = any(event_types)) on conflict (endpoint_id, event_id) do nothing")
-                    .bind(uuid::Uuid::new_v4()).bind(&event.id).bind(&org).bind(event_type)
-                    .execute(&mut *tx).await
-                    .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not queue reconciliation event".into()))?;
-                new_events.push(event);
-            }
+            let event = Event {
+                id: uid("evt"), org: org.clone(), r#type: event_type.into(),
+                signature: sign(&secret, &body), body: body.clone(),
+            };
+            let payload: Value = serde_json::from_str(&body)
+                .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode reconciliation event".into()))?;
+            sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, $3, $4, $5) on conflict (id) do nothing")
+                .bind(&event.id).bind(&org).bind(event_type).bind(payload).bind(&event.signature)
+                .execute(&mut *tx).await
+                .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist reconciliation event".into()))?;
+            sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) select $1, organization_id, id, $2 from webhook_endpoints where organization_id = $3 and enabled = true and (cardinality(event_types) = 0 or $4 = any(event_types)) on conflict (endpoint_id, event_id) do nothing")
+                .bind(uuid::Uuid::new_v4()).bind(&event.id).bind(&org).bind(event_type)
+                .execute(&mut *tx).await
+                .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not queue reconciliation event".into()))?;
+            new_events.push(event);
 
             sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', $3, 'payment', $4, $5)")
                 .bind(uuid::Uuid::new_v4()).bind(&org)
