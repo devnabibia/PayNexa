@@ -25,7 +25,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Standalone webhook worker with signed delivery, DNS resolution/IP pinning, redirect blocking, timeouts, and exponential retries
 - Dashboard controls to enable, disable, delete endpoints, and rotate signing secrets
 - Tenant-scoped API key listing, creation, rotation, and revocation; keys are hashed at rest and can be restricted by permission scope
-- Tenant-scoped control-plane audit history for organisation creation, API-key lifecycle, and webhook configuration changes
+- Tenant-scoped control-plane audit history for organisation creation, API-key lifecycle, webhook configuration, and automatic/manual reconciliation
 - PostgreSQL-backed per-key request throttling (default 120 requests per minute, configurable)
 - Optional PostgreSQL persistence
 
