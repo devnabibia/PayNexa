@@ -1,7 +1,7 @@
 //! PayNexa core: multi-tenant payment orchestration and reconciliation.
 use axum::{
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -410,6 +410,12 @@ async fn h_inv_list(State(a): State<App>, h: HeaderMap) -> Out {
 }
 
 async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out {
+    if let Some(raw) = h.get("idempotency-key") {
+        let key = raw.to_str().map_err(|_| bad("idempotency key must be valid ASCII"))?;
+        if key.trim().is_empty() || key.len() > 128 || key.trim() != key || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(bad("idempotency key must be 1-128 printable ASCII characters without surrounding whitespace"));
+        }
+    }
     let p = {
         let mut s = a.lock();
         let org = auth(&s, &h)?;
@@ -467,6 +473,16 @@ async fn h_events(State(a): State<App>, h: HeaderMap) -> Out {
 }
 
 fn router(app: App) -> Router {
+    // Browser access is disabled by default. Configure a comma-separated exact-origin
+    // allowlist (for example https://paynexa-dashboard.onrender.com) in production.
+    let allowed_origins: Vec<HeaderValue> = std::env::var("CORS_ALLOWED_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|origin| {
+            let value = origin.trim();
+            if value.is_empty() { None } else { HeaderValue::from_str(value).ok() }
+        })
+        .collect();
     Router::new()
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
         .route("/v1/organizations", post(h_org))
@@ -478,7 +494,10 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation", get(h_recon))
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/events", get(h_events))
-        .layer(CorsLayer::permissive())
+        .layer(CorsLayer::new()
+            .allow_origin(allowed_origins)
+            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, HeaderValue::from_static("idempotency-key").into()]))
         .with_state(app)
 }
 
