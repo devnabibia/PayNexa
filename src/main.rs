@@ -1,7 +1,9 @@
 //! PayNexa core: multi-tenant payment orchestration and reconciliation.
 use axum::{
+    body::Body,
     extract::{Path, State},
-    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
     Json, Router,
@@ -1062,6 +1064,51 @@ async fn h_events(State(a): State<App>, h: HeaderMap) -> Out {
     ok(StatusCode::OK, s.events.iter().filter(|e| e.org == org).collect::<Vec<_>>())
 }
 
+async fn db_api_key_guard(
+    State(a): State<App>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if req.method() == Method::OPTIONS || path == "/health" || path == "/v1/organizations" {
+        return next.run(req).await;
+    }
+
+    let Some(db) = &a.db else {
+        return next.run(req).await;
+    };
+    let Some(token) = req.headers().get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+    else {
+        return ApiErr(StatusCode::UNAUTHORIZED, "missing bearer API key".into()).into_response();
+    };
+    let key_hash = hash(token);
+    let org: Option<String> = match sqlx::query_scalar(
+        "select organization_id from api_keys where key_hash = $1 and revoked_at is null"
+    ).bind(&key_hash).fetch_optional(db).await {
+        Ok(org) => org,
+        Err(error) => {
+            eprintln!("API key lookup failed: {error}");
+            return ApiErr(StatusCode::SERVICE_UNAVAILABLE, "authentication store unavailable".into()).into_response();
+        }
+    };
+    let Some(org) = org else {
+        return ApiErr(StatusCode::UNAUTHORIZED, "invalid or revoked API key".into()).into_response();
+    };
+
+    // Keep last-used metadata useful without writing on every API request.
+    if let Err(error) = sqlx::query(
+        "update api_keys set last_used_at = now() where key_hash = $1 and (last_used_at is null or last_used_at < now() - interval '5 minutes')"
+    ).bind(&key_hash).execute(db).await {
+        eprintln!("API key last-used update failed: {error}");
+    }
+    // Populate the local read-through cache so existing handlers can continue
+    // using the same tenant-authentication helper. PostgreSQL remains authoritative.
+    a.lock().keys.insert(key_hash, org);
+    next.run(req).await
+}
+
 fn router(app: App) -> Router {
     // Browser access is disabled by default. Configure a comma-separated exact-origin
     // allowlist (for example https://paynexa-dashboard.onrender.com) in production.
@@ -1091,6 +1138,7 @@ fn router(app: App) -> Router {
         .route("/v1/webhooks/:id/deliveries", get(h_webhook_deliveries))
         .route("/v1/webhooks/:id/rotate-secret", post(h_webhook_rotate_secret))
         .route("/v1/webhooks/:id", patch(h_webhook_update).delete(h_webhook_delete))
+        .layer(middleware::from_fn_with_state(app.clone(), db_api_key_guard))
         .layer(CorsLayer::new()
             .allow_origin(allowed_origins)
             .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS])
