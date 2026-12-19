@@ -9,6 +9,7 @@ create table if not exists settlement_batches (
     gross_amount_minor bigint not null check (gross_amount_minor >= 0),
     fee_amount_minor bigint not null check (fee_amount_minor >= 0),
     net_amount_minor bigint not null check (net_amount_minor >= 0),
+    check (gross_amount_minor - fee_amount_minor = net_amount_minor),
     status text not null check (status in ('matched', 'needs_review')),
     created_at timestamptz not null default now(),
     unique (organization_id, provider, batch_reference),
@@ -29,6 +30,7 @@ create table if not exists settlement_items (
     fee_amount_minor bigint not null check (fee_amount_minor >= 0),
     net_amount_minor bigint not null check (net_amount_minor >= 0),
     currency char(3) not null,
+    check (gross_amount_minor - fee_amount_minor = net_amount_minor),
     match_status text not null check (
         match_status in ('matched', 'missing_payment', 'ambiguous_payment',
                          'amount_mismatch', 'currency_mismatch', 'exception')
