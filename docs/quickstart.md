@@ -136,6 +136,10 @@ cargo run --release --bin webhook_worker
 
 The worker retries failed requests with bounded backoff. Endpoint verification and receiver-side replay protection are not yet implemented.
 
+## API request limits
+
+When PostgreSQL is configured, authenticated API keys are limited to **120 requests per database minute** by default. Configure `PAYNEXA_RATE_LIMIT_PER_MINUTE` to change the per-key limit (valid range: 1–10,000). Limits are stored in PostgreSQL and apply across API instances. Responses that exceed the limit return HTTP `429` with a `Retry-After: 60` header. In-memory mode without PostgreSQL does not provide this shared rate limiter.
+
 ## Production limitations
 
 Do not use this prototype to collect real customer funds. Before production, PayNexa still needs durable database-backed domain repositories, atomic cross-instance idempotency, authenticated organisation onboarding, outbound webhook delivery with retries, provider callback verification, live provider certification, observability, backup/restore testing, independent security review, and legal/regulatory review for each market. Use licensed payment providers and obtain required approvals before processing live transactions.
