@@ -1453,7 +1453,7 @@ async fn h_recon_match(
     let mut tx = db.begin().await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start manual reconciliation".into()))?;
     let payment: Option<(String, i64, String, String)> = sqlx::query_as(
-        "select status, amount_minor, trim(currency), reconciliation_status         from payments where id = $1 and organization_id = $2 for update"
+        "select status, amount_minor, trim(currency), reconciliation_status from payments where id = $1 and organization_id = $2 for update"
     ).bind(&payment_id).bind(&org).fetch_optional(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load payment".into()))?;
     let (payment_status, amount, currency, current_reconciliation) = payment
@@ -1466,7 +1466,7 @@ async fn h_recon_match(
     }
 
     let invoice: Option<(String, i64, i64, String, String)> = sqlx::query_as(
-        "select id, amount_minor, amount_paid_minor, trim(currency), status         from invoices where organization_id = $1 and reference = $2 for update"
+        "select id, amount_minor, amount_paid_minor, trim(currency), status from invoices where organization_id = $1 and reference = $2 for update"
     ).bind(&org).bind(invoice_reference).fetch_optional(&mut *tx).await
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load target invoice".into()))?;
     let (invoice_id, invoice_amount, invoice_paid, invoice_currency, invoice_status) = invoice
