@@ -434,6 +434,34 @@ async fn load(db: &PgPool) -> Result<Store, sqlx::Error> {
     Ok(s)
 }
 
+async fn db_payments(db: &PgPool, org: &str, payment_id: Option<&str>) -> Result<Vec<Payment>, sqlx::Error> {
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object(            'id', p.id, 'amount', p.amount_minor, 'currency', trim(p.currency),            'reference', p.reference, 'provider', p.provider, 'status', p.status,            'reconciliation', p.reconciliation_status, 'invoice', i.reference,            'created_at', extract(epoch from p.created_at)::bigint,            'attempts', coalesce((                select jsonb_agg(jsonb_build_object(                    'provider', a.provider, 'ok', (a.status = 'succeeded'),                    'message', coalesce(a.provider_reference, a.failure_message, '')                ) order by a.created_at)                from payment_attempts a                where a.payment_id = p.id and a.organization_id = p.organization_id            ), '[]'::jsonb)         ) from payments p         left join invoices i on i.id = p.invoice_id and i.organization_id = p.organization_id         where p.organization_id = $1 and ($2::text is null or p.id = $2)         order by p.created_at desc, p.id desc"
+    ).bind(org).bind(payment_id).fetch_all(db).await?;
+    rows.into_iter()
+        .map(serde_json::from_value::<Payment>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}
+
+fn invoice_from_db_json(value: Value) -> Invoice {
+    let status = match value["status"].as_str().unwrap_or_default() {
+        "paid" => InvStatus::Paid,
+        "partially_paid" => InvStatus::PartiallyPaid,
+        "overpaid" => InvStatus::Overpaid,
+        _ => InvStatus::Open,
+    };
+    Invoice {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        org: value["org"].as_str().unwrap_or_default().to_string(),
+        reference: value["reference"].as_str().unwrap_or_default().to_string(),
+        customer: value["customer"].as_str().unwrap_or_default().to_string(),
+        amount: value["amount"].as_i64().unwrap_or_default(),
+        paid: value["paid"].as_i64().unwrap_or_default(),
+        status,
+    }
+}
+
 // ---------- HTTP ----------
 fn auth(s: &Store, h: &HeaderMap) -> Result<String, ApiErr> {
     let t = h.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "))
@@ -957,9 +985,16 @@ async fn h_inv_new(State(a): State<App>, h: HeaderMap, Json(b): Json<NewInv>) ->
     ok(StatusCode::CREATED, inv)
 }
 async fn h_inv_list(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    if let Some(db) = &a.db {
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "select jsonb_build_object(                'id', id, 'org', organization_id, 'reference', reference,                'customer', coalesce(customer_reference, ''), 'amount', amount_minor,                'paid', amount_paid_minor, 'status', status             ) from invoices where organization_id = $1             order by created_at desc, id desc"
+        ).bind(&org).fetch_all(db).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load invoices".into()))?;
+        return ok(StatusCode::OK, rows.into_iter().map(invoice_from_db_json).collect::<Vec<_>>());
+    }
     let s = a.lock();
-    let org = auth(&s, &h)?;
-    ok(StatusCode::OK, s.invoices.iter().filter(|i| i.org == org).collect::<Vec<_>>())
+    ok(StatusCode::OK, s.invoices.iter().filter(|i| i.org == org).cloned().collect::<Vec<_>>())
 }
 
 async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out {
@@ -1194,14 +1229,26 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
     ok(StatusCode::CREATED, payment)
 }
 async fn h_pay_list(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    if let Some(db) = &a.db {
+        let payments = db_payments(db, &org, None).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load payments".into()))?;
+        return ok(StatusCode::OK, payments);
+    }
     let s = a.lock();
-    let org = auth(&s, &h)?;
-    ok(StatusCode::OK, s.payments.iter().filter(|p| p.org == org).collect::<Vec<_>>())
+    ok(StatusCode::OK, s.payments.iter().filter(|p| p.org == org).cloned().collect::<Vec<_>>())
 }
 async fn h_pay_get(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    if let Some(db) = &a.db {
+        let mut payments = db_payments(db, &org, Some(&id)).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load payment".into()))?;
+        let payment = payments.pop().ok_or(ApiErr(StatusCode::NOT_FOUND, "payment not found".into()))?;
+        return ok(StatusCode::OK, payment);
+    }
     let s = a.lock();
-    let org = auth(&s, &h)?;
-    let p = s.payments.iter().find(|p| p.org == org && p.id == id).ok_or(ApiErr(StatusCode::NOT_FOUND, "payment not found".into()))?;
+    let p = s.payments.iter().find(|p| p.org == org && p.id == id)
+        .ok_or(ApiErr(StatusCode::NOT_FOUND, "payment not found".into()))?;
     ok(StatusCode::OK, p)
 }
 
@@ -1227,9 +1274,16 @@ async fn h_unknown_idempotency(State(a): State<App>, h: HeaderMap) -> Out {
 }
 
 async fn h_recon(State(a): State<App>, h: HeaderMap) -> Out {
-    let s = a.lock();
-    let org = auth(&s, &h)?;
-    let mine: Vec<&Payment> = s.payments.iter().filter(|p| p.org == org).collect();
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let database_payments;
+    let mine: Vec<Payment> = if let Some(db) = &a.db {
+        database_payments = db_payments(db, &org, None).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load reconciliation data".into()))?;
+        database_payments
+    } else {
+        let s = a.lock();
+        s.payments.iter().filter(|p| p.org == org).cloned().collect()
+    };
     let count = |r: Recon| mine.iter().filter(|p| p.reconciliation == r).count();
     let mut perf: HashMap<String, (u32, u32, i64)> = HashMap::new();
     for p in &mine {
@@ -1240,7 +1294,7 @@ async fn h_recon(State(a): State<App>, h: HeaderMap) -> Out {
         }
     }
     let perf: Value = perf.into_iter().map(|(k, (t, w, v))| (k, json!({ "attempts": t, "successes": w, "volume": v }))).collect::<serde_json::Map<_, _>>().into();
-    let needs_review: Vec<&&Payment> = mine.iter().filter(|p| matches!(p.reconciliation, Recon::Partial | Recon::Overpaid | Recon::Unmatched)).collect();
+    let needs_review: Vec<&Payment> = mine.iter().filter(|p| matches!(p.reconciliation, Recon::Partial | Recon::Overpaid | Recon::Unmatched)).collect();
     ok(StatusCode::OK, json!({
         "matched": count(Recon::Matched), "partial": count(Recon::Partial), "overpaid": count(Recon::Overpaid), "unmatched": count(Recon::Unmatched),
         "needs_review": needs_review, "provider_performance": perf,
