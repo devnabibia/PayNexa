@@ -487,12 +487,21 @@ async fn postgres_idempotency_unknown_outcomes_are_never_reclaimed() {
         .unwrap();
     assert_eq!(duplicate.rows_affected(), 0, "a duplicate request must not reclaim an existing reservation");
 
-    sqlx::query("update idempotency_keys set state = 'unknown', created_at = now() - interval '10 minutes' where organization_id = $1 and idempotency_key = $2")
+    sqlx::query("update idempotency_keys set created_at = now() - interval '10 minutes' where organization_id = $1 and idempotency_key = $2")
         .bind(&org)
         .bind(&key)
         .execute(&pool)
         .await
         .unwrap();
+    let stale_transition = sqlx::query(
+        "update idempotency_keys set state = 'unknown' where organization_id = $1 and idempotency_key = $2 and state = 'processing' and response_body is null and created_at < now() - interval '5 minutes'"
+    )
+    .bind(&org)
+    .bind(&key)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stale_transition.rows_affected(), 1, "stale processing reservation should transition to unknown");
 
     let retry = sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state) values ($1, $2, $3, 'processing') on conflict (organization_id, idempotency_key) do nothing")
         .bind(&org)
