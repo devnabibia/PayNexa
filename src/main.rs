@@ -123,9 +123,10 @@ struct Event {
     body: String,
     signature: String,
 }
+#[derive(Clone)]
 struct Org { name: String, secret: String }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Store {
     orgs: HashMap<String, Org>,
     keys: HashMap<String, String>,
@@ -560,10 +561,10 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
         }
     }
 
-    let result = {
-        let mut s = a.lock();
-        pay(&mut s, &org, b, idem.clone())
-    };
+    // Build the candidate payment against a private snapshot. Do not mutate
+    // shared in-memory state until the typed PostgreSQL transaction commits.
+    let mut staged = a.lock().clone();
+    let result = pay(&mut staged, &org, b, idem.clone());
     let payment = match result {
         Ok(payment) => payment,
         Err(error) => {
@@ -639,6 +640,35 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
                 .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not complete idempotency record".into()))?;
         }
         tx.commit().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit payment".into()))?;
+    }
+
+    // Publish only this payment's staged changes after durable persistence.
+    // Merge by identity so unrelated concurrent requests are not overwritten.
+    {
+        let mut live = a.lock();
+        if let Some(candidate) = staged.payments.iter().find(|p| p.id == payment.id).cloned() {
+            if let Some(existing) = live.payments.iter_mut().find(|p| p.id == payment.id) {
+                *existing = candidate;
+            } else {
+                live.payments.push(candidate);
+            }
+        }
+        for candidate in &staged.invoices {
+            if let Some(existing) = live.invoices.iter_mut().find(|i| i.id == candidate.id) {
+                if existing.paid < candidate.paid {
+                    *existing = candidate.clone();
+                }
+            }
+        }
+        for candidate in staged.events.iter().filter(|e| !live.events.iter().any(|v| v.id == e.id)) {
+            live.events.push(candidate.clone());
+        }
+        if let Some(key) = &idem {
+            let storage_key = format!("{org}:{key}");
+            live.idem.insert(storage_key.clone(), (payment.id.clone(), request_hash.clone()));
+            live.touch("idem", storage_key);
+        }
+        live.touch("payment", payment.id.clone());
     }
     a.flush().await;
     ok(StatusCode::CREATED, payment)
