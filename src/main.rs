@@ -827,7 +827,7 @@ fn valid_webhook_url(raw: &str) -> Result<String, ApiErr> {
     }
     Ok(parsed.to_string())
 }
-fn encrypt_webhook_secret(secret: &str) -> Result<Vec<u8>, ApiErr> {
+fn webhook_encryption_key() -> Result<Vec<u8>, ApiErr> {
     let encoded = std::env::var("WEBHOOK_ENCRYPTION_KEY")
         .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook encryption is not configured".into()))?;
     let key = hex::decode(encoded)
@@ -835,14 +835,46 @@ fn encrypt_webhook_secret(secret: &str) -> Result<Vec<u8>, ApiErr> {
     if key.len() != 32 {
         return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "WEBHOOK_ENCRYPTION_KEY must decode to 32 bytes".into()));
     }
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    Ok(key)
+}
+
+fn encrypt_secret_with_key(secret: &str, key: &[u8]) -> Result<Vec<u8>, ApiErr> {
+    if key.len() != 32 {
+        return Err(ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "secret encryption key must contain 32 bytes".into()));
+    }
+    let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not initialise secret encryption".into()))?;
     let nonce_bytes = uuid::Uuid::new_v4().as_bytes()[..12].to_vec();
     let encrypted = cipher.encrypt(Nonce::from_slice(&nonce_bytes), secret.as_bytes())
-        .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encrypt webhook secret".into()))?;
+        .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encrypt secret".into()))?;
     let mut stored = nonce_bytes;
     stored.extend(encrypted);
     Ok(stored)
+}
+
+fn decrypt_secret_with_key(stored: &[u8], key: &[u8]) -> Result<String, ApiErr> {
+    const NONCE_LENGTH: usize = 12;
+    const AUTH_TAG_LENGTH: usize = 16;
+    if key.len() != 32 || stored.len() < NONCE_LENGTH + AUTH_TAG_LENGTH {
+        return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "stored event secret cannot be decrypted".into()));
+    }
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "stored event secret cannot be decrypted".into()))?;
+    let (nonce, ciphertext) = stored.split_at(NONCE_LENGTH);
+    let plaintext = cipher.decrypt(Nonce::from_slice(nonce), ciphertext)
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "stored event secret cannot be decrypted; verify WEBHOOK_ENCRYPTION_KEY".into()))?;
+    String::from_utf8(plaintext)
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "stored event secret is not valid text".into()))
+}
+
+fn encrypt_webhook_secret(secret: &str) -> Result<Vec<u8>, ApiErr> {
+    let key = webhook_encryption_key()?;
+    encrypt_secret_with_key(secret, &key)
+}
+
+fn decrypt_webhook_secret(stored: &[u8]) -> Result<String, ApiErr> {
+    let key = webhook_encryption_key()?;
+    decrypt_secret_with_key(stored, &key)
 }
 async fn h_webhook_create(State(a): State<App>, h: HeaderMap, Json(b): Json<NewWebhookEndpoint>) -> Out {
     let org = { let s = a.lock(); auth(&s, &h)? };
@@ -2056,6 +2088,22 @@ mod tests {
 
         sqlx::query("delete from organizations where id=$1")
             .bind(&org).execute(&db).await.unwrap();
+    }
+
+    #[test]
+    fn encrypted_secrets_round_trip_and_reject_tampering() {
+        let key = [42_u8; 32];
+        let secret = "whsec_test-signing-secret";
+        let encrypted = encrypt_secret_with_key(secret, &key).unwrap();
+        assert_ne!(encrypted, secret.as_bytes());
+        assert_eq!(decrypt_secret_with_key(&encrypted, &key).unwrap(), secret);
+
+        let mut tampered = encrypted.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(decrypt_secret_with_key(&tampered, &key).is_err());
+        assert!(decrypt_secret_with_key(&encrypted, &[7_u8; 32]).is_err());
+        assert!(decrypt_secret_with_key(&encrypted[..20], &key).is_err());
     }
 
     #[test]
