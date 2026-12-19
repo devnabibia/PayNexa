@@ -462,7 +462,7 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
 
     // Claim the tenant-scoped idempotency key before processing. The unique
     // database key serializes requests even when multiple API instances run.
-    let claimed = if let (Some(db), Some(key)) = (&a.db, &idem) {
+    if let (Some(db), Some(key)) = (&a.db, &idem) {
         let inserted = sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash) values ($1, $2, $3) on conflict do nothing")
             .bind(&org).bind(key).bind(&request_hash).execute(db).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not reserve idempotency key".into()))?
@@ -481,19 +481,21 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
             }
             return Err(ApiErr(StatusCode::CONFLICT, "a request with this idempotency key is still processing; retry shortly".into()));
         }
-        true
-    } else { true };
+    }
 
-    let payment = {
+    let result = {
         let mut s = a.lock();
-        let result = pay(&mut s, &org, b, idem.clone());
-        if result.is_err() {
+        pay(&mut s, &org, b, idem.clone())
+    };
+    let payment = match result {
+        Ok(payment) => payment,
+        Err(error) => {
             if let (Some(db), Some(key)) = (&a.db, &idem) {
                 let _ = sqlx::query("delete from idempotency_keys where organization_id = $1 and idempotency_key = $2 and response_body is null")
                     .bind(&org).bind(key).execute(db).await;
             }
+            return Err(error);
         }
-        result?
     };
 
     if let Some(db) = &a.db {
