@@ -2160,6 +2160,8 @@ mod tests {
     fn api_key_scope_validation_rejects_unknown_or_conflicting_scopes() {
         assert!(normalise_scopes(&["payments:read".into()]).is_ok());
         assert!(normalise_scopes(&["audit_logs:read".into()]).is_ok());
+        assert!(normalise_scopes(&["settlements:read".into()]).is_ok());
+        assert!(normalise_scopes(&["settlements:write".into()]).is_ok());
         assert_eq!(normalise_scopes(&[]).unwrap(), vec!["*".to_string()]);
         assert!(normalise_scopes(&["unknown:scope".into()]).is_err());
         assert!(normalise_scopes(&["*".into(), "payments:read".into()]).is_err());
