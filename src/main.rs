@@ -606,7 +606,7 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
                         "overpaid" => Recon::Overpaid,
                         _ => Recon::Unmatched,
                     };
-                    persisted_invoice = Some((id, total, if total == amount { "paid" } else if total < amount { "partially_paid" } else { "overpaid" }.to_string()));
+                    persisted_invoice = Some((id, total, (if total == amount { "paid" } else if total < amount { "partially_paid" } else { "overpaid" }).to_string()));
                     let invoice_status = if total == amount { "paid" } else if total < amount { "partially_paid" } else { "overpaid" };
                     sqlx::query("update invoices set amount_paid_minor = $3, status = $4, updated_at = now() where id = $1 and organization_id = $2")
                         .bind(&invoice_id).bind(&org).bind(total).bind(invoice_status).execute(&mut *tx).await
