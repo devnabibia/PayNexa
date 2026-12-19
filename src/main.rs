@@ -48,7 +48,7 @@ struct MPesa;
 struct Airtel;
 struct Card;
 fn tx(prefix: &str) -> String {
-    format!("{prefix}{}", &uuid::Uuid::new_v4().simple().to_string()[..8].to_uppercase())
+    format!("{prefix}{}", uuid::Uuid::new_v4().simple().to_string()[..8].to_uppercase())
 }
 // Sandbox behaviour: M-Pesa declines phones ending 99, Airtel ending 77, cards decline above 1,000,000.
 impl Adapter for MPesa {
@@ -271,7 +271,7 @@ fn rerun(s: &mut Store, org: &str) -> usize {
         .filter(|&i| {
             let p = &s.payments[i];
             p.org == org && p.status == "succeeded" && p.reconciliation == Recon::Unmatched
-                && p.reference.as_ref().map_or(false, |r| s.invoices.iter().any(|v| v.org == org && &v.reference == r))
+                && p.reference.as_ref().is_some_and(|r| s.invoices.iter().any(|v| v.org == org && &v.reference == r))
         })
         .collect();
     for &i in &todo { reconcile(s, i); }
