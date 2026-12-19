@@ -150,7 +150,7 @@ fn sign(secret: &str, body: &str) -> String {
 fn uid(p: &str) -> String { format!("{p}_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]) }
 
 fn create_org(s: &mut Store, name: &str) -> (String, String, String) {
-    let (id, key, secret) = (uid("org"), format!("nc_live_{}", uuid::Uuid::new_v4().simple()), format!("whsec_{}", uuid::Uuid::new_v4().simple()));
+    let (id, key, secret) = (uid("org"), format!("nc_test_{}", uuid::Uuid::new_v4().simple()), format!("whsec_{}", uuid::Uuid::new_v4().simple()));
     s.keys.insert(hash(&key), id.clone());
     s.orgs.insert(id.clone(), Org { name: name.into(), secret: secret.clone() });
     s.touch("org", id.clone());
