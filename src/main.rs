@@ -447,20 +447,71 @@ async fn h_inv_list(State(a): State<App>, h: HeaderMap) -> Out {
 }
 
 async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out {
-    if let Some(raw) = h.get("idempotency-key") {
+    let idem = if let Some(raw) = h.get("idempotency-key") {
         let key = raw.to_str().map_err(|_| bad("idempotency key must be valid ASCII"))?;
         if key.trim().is_empty() || key.len() > 128 || key.trim() != key || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(bad("idempotency key must be 1-128 printable ASCII characters without surrounding whitespace"));
         }
-    }
-    let p = {
-        let mut s = a.lock();
-        let org = auth(&s, &h)?;
-        let idem = h.get("idempotency-key").and_then(|v| v.to_str().ok()).map(String::from);
-        pay(&mut s, &org, b, idem)?
+        Some(key.to_string())
+    } else { None };
+    let org = {
+        let s = a.lock();
+        auth(&s, &h)?
     };
+    let request_hash = hex::encode(Sha256::digest(serde_json::to_vec(&b).map_err(|_| bad("invalid payment request"))?));
+
+    // Claim the tenant-scoped idempotency key before processing. The unique
+    // database key serializes requests even when multiple API instances run.
+    let claimed = if let (Some(db), Some(key)) = (&a.db, &idem) {
+        let inserted = sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash) values ($1, $2, $3) on conflict do nothing")
+            .bind(&org).bind(key).bind(&request_hash).execute(db).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not reserve idempotency key".into()))?
+            .rows_affected() == 1;
+        if !inserted {
+            let row: (String, Option<Value>) = sqlx::query_as("select request_hash, response_body from idempotency_keys where organization_id = $1 and idempotency_key = $2")
+                .bind(&org).bind(key).fetch_one(db).await
+                .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not read idempotency record".into()))?;
+            if row.0 != request_hash {
+                return Err(ApiErr(StatusCode::CONFLICT, "idempotency key was already used with a different request".into()));
+            }
+            if let Some(body) = row.1 {
+                let mut payment: Payment = serde_json::from_value(body).map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "stored idempotency response is invalid".into()))?;
+                payment.org = org;
+                return ok(StatusCode::OK, payment);
+            }
+            return Err(ApiErr(StatusCode::CONFLICT, "a request with this idempotency key is still processing; retry shortly".into()));
+        }
+        true
+    } else { true };
+
+    let payment = {
+        let mut s = a.lock();
+        let result = pay(&mut s, &org, b, idem.clone());
+        if result.is_err() {
+            if let (Some(db), Some(key)) = (&a.db, &idem) {
+                let _ = sqlx::query("delete from idempotency_keys where organization_id = $1 and idempotency_key = $2 and response_body is null")
+                    .bind(&org).bind(key).execute(db).await;
+            }
+        }
+        result?
+    };
+
+    if let Some(db) = &a.db {
+        let body = serde_json::to_value(&payment).map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode payment".into()))?;
+        let mut tx = db.begin().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start payment transaction".into()))?;
+        sqlx::query("insert into payments (id, organization_id, amount_minor, currency, reference, provider, status, reconciliation_status) values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (id) do nothing")
+            .bind(&payment.id).bind(&org).bind(payment.amount).bind(&payment.currency).bind(&payment.reference)
+            .bind(&payment.provider).bind(&payment.status).bind(format!("{:?}", payment.reconciliation).to_lowercase())
+            .execute(&mut *tx).await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist payment".into()))?;
+        if let Some(key) = &idem {
+            sqlx::query("update idempotency_keys set payment_id = $3, response_status = 201, response_body = $4 where organization_id = $1 and idempotency_key = $2")
+                .bind(&org).bind(key).bind(&payment.id).bind(&body).execute(&mut *tx).await
+                .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not complete idempotency record".into()))?;
+        }
+        tx.commit().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit payment".into()))?;
+    }
     a.flush().await;
-    ok(StatusCode::CREATED, p)
+    ok(StatusCode::CREATED, payment)
 }
 async fn h_pay_list(State(a): State<App>, h: HeaderMap) -> Out {
     let s = a.lock();
