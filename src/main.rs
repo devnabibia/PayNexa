@@ -296,7 +296,7 @@ fn rerun(s: &mut Store, org: &str) -> usize {
 fn row(s: &Store, kind: &str, id: &str) -> Option<(String, Value)> {
     let org_of = |k: &str| k.split(':').next().unwrap_or_default().to_string();
     match kind {
-        "org" => s.orgs.get(id).map(|o| (id.to_string(), json!({ "name": o.name, "secret": o.secret }))),
+        "org" => s.orgs.get(id).map(|o| (id.to_string(), json!({ "name": o.name }))),
         "key" => s.keys.get(id).map(|o| (o.clone(), json!({ "org": o }))),
         "payment" => s.payments.iter().find(|p| p.id == id).map(|p| (p.org.clone(), serde_json::to_value(p).unwrap())),
         "invoice" => s.invoices.iter().find(|i| i.id == id).map(|i| (i.org.clone(), serde_json::to_value(i).unwrap())),
@@ -359,13 +359,47 @@ async fn load(db: &PgPool) -> Result<Store, sqlx::Error> {
         }
     }
 
-    // Typed tables are authoritative for financial records. Upsert by ID so
-    // records written by the compatibility layer cannot create duplicates.
-    let orgs: Vec<(String, String)> =
-        sqlx::query_as("select id, name from organizations").fetch_all(db).await?;
-    for (id, name) in orgs {
-        s.orgs.entry(id).and_modify(|o| o.name = name.clone())
-            .or_insert(Org { name, secret: String::new() });
+    // Move legacy organisation signing secrets out of JSONB and into the
+    // encrypted typed column. If encryption is not configured yet, keep the
+    // legacy value available in memory and retry the migration on next startup.
+    let legacy_secrets: Vec<(String, String)> = s.orgs.iter()
+        .filter(|(_, record)| !record.secret.is_empty())
+        .map(|(id, record)| (id.clone(), record.secret.clone()))
+        .collect();
+    for (id, secret) in legacy_secrets {
+        let existing: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+            "select event_secret_ciphertext from organizations where id = $1"
+        ).bind(&id).fetch_optional(db).await?;
+        if let Some(mut ciphertext) = existing {
+            if ciphertext.is_none() {
+                if let Ok(encrypted) = encrypt_webhook_secret(&secret) {
+                    sqlx::query("update organizations set event_secret_ciphertext = $2 where id = $1 and event_secret_ciphertext is null")
+                        .bind(&id).bind(encrypted).execute(db).await?;
+                    ciphertext = Some(Vec::new());
+                }
+            }
+            if ciphertext.is_some() {
+                sqlx::query("update records set doc = doc - 'secret' where kind = 'org' and id = $1")
+                    .bind(&id).execute(db).await?;
+            }
+        }
+    }
+
+    // Typed organisation rows are authoritative for names and encrypted
+    // signing secrets; plaintext compatibility fields are never written back.
+    let orgs: Vec<(String, String, Option<Vec<u8>>)> =
+        sqlx::query_as("select id, name, event_secret_ciphertext from organizations")
+            .fetch_all(db).await?;
+    for (id, name, ciphertext) in orgs {
+        let secret = match ciphertext {
+            Some(bytes) => decrypt_webhook_secret(&bytes)
+                .map_err(|error| sqlx::Error::Decode(Box::new(std::io::Error::new(std::io::ErrorKind::Other, error.1))))?,
+            None => s.orgs.get(&id).map(|record| record.secret.clone()).unwrap_or_default(),
+        };
+        s.orgs.entry(id).and_modify(|record| {
+            record.name = name.clone();
+            record.secret = secret.clone();
+        }).or_insert(Org { name, secret });
     }
     // The typed api_keys table is authoritative. Do not resurrect revoked keys
     // from older compatibility records during a restart.
@@ -510,9 +544,10 @@ async fn h_org(State(a): State<App>, h: HeaderMap, Json(b): Json<NewOrg>) -> Out
     let secret = format!("whsec_{}", uuid::Uuid::new_v4().simple());
     let key_prefix = key[..16].to_string();
     if let Some(db) = &a.db {
+        let encrypted_event_secret = encrypt_webhook_secret(&secret)?;
         let mut tx = db.begin().await.map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database unavailable".into()))?;
-        sqlx::query("insert into organizations (id, name, webhook_secret_hash) values ($1, $2, $3)")
-            .bind(&id).bind(name).bind(hash(&secret)).execute(&mut *tx).await
+        sqlx::query("insert into organizations (id, name, webhook_secret_hash, event_secret_ciphertext) values ($1, $2, $3, $4)")
+            .bind(&id).bind(name).bind(hash(&secret)).bind(encrypted_event_secret).execute(&mut *tx).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not create organisation".into()))?;
         sqlx::query("insert into api_keys (id, organization_id, key_hash, key_prefix, label) values ($1, $2, $3, $4, 'default')")
             .bind(uuid::Uuid::new_v4()).bind(&id).bind(hash(&key)).bind(&key_prefix).execute(&mut *tx).await
