@@ -52,8 +52,15 @@ paths:
               type: object
               properties:
                 label: { type: string, maxLength: 80 }
+                scopes:
+                  type: array
+                  uniqueItems: true
+                  items:
+                    type: string
+                    enum: ['*', api_keys:read, api_keys:write, payments:read, payments:write, invoices:read, invoices:write, providers:read, providers:write, reconciliation:read, reconciliation:write, events:read, webhooks:read, webhooks:write]
+                  description: Omit or provide an empty array for full sandbox access; otherwise grant only the listed permissions.
       responses:
-        '201': { description: API key created and returned once }
+        '201': { description: API key created and returned once with its scopes }
         '400': { description: Invalid key label }
         '503': { description: PostgreSQL is required for key management }
   /v1/api-keys/{id}/rotate:
