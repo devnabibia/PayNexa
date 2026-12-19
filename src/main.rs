@@ -933,21 +933,39 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
     // Claim the tenant-scoped idempotency key before processing. The unique
     // database key serializes requests even when multiple API instances run.
     if let (Some(db), Some(key)) = (&a.db, &idem) {
-        let inserted = sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash) values ($1, $2, $3) on conflict (organization_id, idempotency_key) do update set request_hash = excluded.request_hash, created_at = now() where idempotency_keys.response_body is null and idempotency_keys.created_at < now() - interval '5 minutes'")
+        let inserted = sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state) values ($1, $2, $3, 'processing') on conflict (organization_id, idempotency_key) do nothing")
             .bind(&org).bind(key).bind(&request_hash).execute(db).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not reserve idempotency key".into()))?
             .rows_affected() == 1;
         if !inserted {
-            let row: (String, Option<Value>) = sqlx::query_as("select request_hash, response_body from idempotency_keys where organization_id = $1 and idempotency_key = $2")
+            let row: (String, Option<Value>, String, bool) = sqlx::query_as(
+                "select request_hash, response_body, state, created_at < now() - interval '5 minutes' \
+                 from idempotency_keys where organization_id = $1 and idempotency_key = $2"
+            )
                 .bind(&org).bind(key).fetch_one(db).await
                 .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not read idempotency record".into()))?;
             if row.0 != request_hash {
                 return Err(ApiErr(StatusCode::CONFLICT, "idempotency key was already used with a different request".into()));
             }
+            if row.2 == "unknown" {
+                return Err(ApiErr(StatusCode::CONFLICT, "payment outcome is unknown; do not retry this payment until the provider outcome has been checked".into()));
+            }
             if let Some(body) = row.1 {
+                if row.2 != "completed" {
+                    return Err(ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "idempotency response state is inconsistent".into()));
+                }
                 let mut payment: Payment = serde_json::from_value(body).map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "stored idempotency response is invalid".into()))?;
                 payment.org = org;
                 return ok(StatusCode::OK, payment);
+            }
+            if row.2 == "completed" {
+                return Err(ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "completed idempotency record has no response".into()));
+            }
+            if row.3 {
+                sqlx::query("update idempotency_keys set state = 'unknown' where organization_id = $1 and idempotency_key = $2 and state = 'processing' and response_body is null")
+                    .bind(&org).bind(key).execute(db).await
+                    .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not mark idempotency outcome unknown".into()))?;
+                return Err(ApiErr(StatusCode::CONFLICT, "payment outcome is unknown; do not retry this payment until the provider outcome has been checked".into()));
             }
             return Err(ApiErr(StatusCode::CONFLICT, "a request with this idempotency key is still processing; retry shortly".into()));
         }
@@ -1055,7 +1073,7 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
 
         let body = serde_json::to_value(&payment).map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode payment".into()))?;
         if let Some(key) = &idem {
-            sqlx::query("update idempotency_keys set payment_id = $3, response_status = 201, response_body = $4 where organization_id = $1 and idempotency_key = $2")
+            sqlx::query("update idempotency_keys set state = 'completed', payment_id = $3, response_status = 201, response_body = $4 where organization_id = $1 and idempotency_key = $2")
                 .bind(&org).bind(key).bind(&payment.id).bind(&body).execute(&mut *tx).await
                 .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not complete idempotency record".into()))?;
         }
@@ -1065,7 +1083,9 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
         }.await;
         if let Err(error) = persistence_result {
             if let Some(key) = &idem {
-                let _ = sqlx::query("delete from idempotency_keys where organization_id = $1 and idempotency_key = $2 and response_body is null")
+                // Provider execution has already been attempted. Keep the reservation
+                // and mark it unknown instead of allowing a retry to charge again.
+                let _ = sqlx::query("update idempotency_keys set state = 'unknown' where organization_id = $1 and idempotency_key = $2 and state = 'processing' and response_body is null")
                     .bind(&org).bind(key).execute(db).await;
             }
             return Err(error);
