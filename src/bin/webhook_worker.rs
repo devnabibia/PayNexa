@@ -66,7 +66,9 @@ fn public_ip(ip: IpAddr) -> bool {
             }
             let segments = v.segments();
             (segments[0] & 0xe000) == 0x2000
-                && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
+                && !(segments[0] == 0x2001 && (segments[1] <= 0x01ff || segments[1] == 0x0db8))
+                && segments[0] != 0x2002
+                && !(segments[0] == 0x3fff && segments[1] <= 0x0fff)
         }
     }
 }
@@ -245,7 +247,7 @@ mod tests {
         for address in ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1",
             "169.254.169.254", "100.64.0.1", "192.0.2.1", "198.51.100.1",
             "203.0.113.1", "224.0.0.1", "240.0.0.1", "::1",
-            "fc00::1", "fe80::1", "2001:db8::1"] {
+            "fc00::1", "fe80::1", "2001:db8::1", "2001:1::1", "2002:0808:0808::1", "3fff::1"] {
             assert!(!public_ip(address.parse().unwrap()), "unexpectedly allowed {address}");
         }
     }
