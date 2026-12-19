@@ -11,7 +11,8 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Multi-tenant organization creation and bearer API keys
 - Provider selection and sandbox failover
 - Payment and invoice endpoints
-- Idempotency-key support in the in-memory domain model
+- Idempotency-key support with request-payload mismatch detection in the in-memory domain model
+- Exact-origin CORS allowlisting through `CORS_ALLOWED_ORIGINS` (disabled by default)
 - Basic invoice reconciliation
 - HMAC-SHA256 event signatures
 - Optional PostgreSQL persistence
@@ -22,7 +23,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 cargo run
 ```
 
-The API listens on port `8080` by default. Without `DATABASE_URL`, the prototype uses in-memory storage and loses data on restart.
+The API listens on port `8080` by default. Without `DATABASE_URL`, the prototype uses in-memory storage and loses data on restart. Browser origins are blocked by default; set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins such as `http://localhost:5173` for local dashboard development.
 
 With PostgreSQL:
 
@@ -87,7 +88,7 @@ Before any live-money integration:
 - Replace prototype organization creation with an authenticated onboarding and approval process.
 - Hash API keys at rest, support scoped keys, rotation, revocation, and last-used tracking.
 - Enforce tenant ownership in every query; add PostgreSQL row-level security as defence in depth.
-- Compare request hashes when an idempotency key is reused; reject the same key with a different request.
+- Move idempotency into a database transaction with a unique tenant-scoped key; the current prototype detects payload mismatches but remains process-local and is not safe for concurrent multi-instance production use.
 - Use database transactions and unique constraints for payment creation, idempotency, invoice updates, and ledger posting.
 - Never mark a payment successful based only on a client request. Confirm provider status using authenticated callbacks or provider-side status queries.
 - Encrypt provider secrets using a managed KMS or equivalent; never log credentials or sensitive payment data.
