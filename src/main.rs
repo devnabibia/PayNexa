@@ -493,7 +493,7 @@ async fn h_api_keys(State(a): State<App>, h: HeaderMap) -> Out {
     for row in &mut rows {
         let is_current = current_hash.as_deref() == row["key_hash"].as_str();
         if let Some(object) = row.as_object_mut() {
-            object.remove("key_hash");
+            let _ = object.remove("key_hash");
             object.insert("is_current".into(), json!(is_current));
         }
     }
