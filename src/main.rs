@@ -1847,7 +1847,7 @@ async fn h_settlement_import(
         "type": event_type,
         "created_at": now(),
         "data": {
-            "batch_id": batch_id,
+            "batch_id": batch_id.to_string(),
             "provider": provider,
             "batch_reference": batch_reference,
             "currency": currency,
@@ -1895,7 +1895,7 @@ async fn h_settlement_import(
     a.flush().await;
 
     ok(StatusCode::CREATED, json!({
-        "id": batch_id,
+        "id": batch_id.to_string(),
         "provider": provider,
         "batch_reference": batch_reference,
         "currency": currency,
