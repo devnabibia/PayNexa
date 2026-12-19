@@ -112,7 +112,6 @@ struct Payment {
     invoice: Option<String>,
     created_at: u64,
 }
-#[derive(Clone, Serialize, Deserialize)]
 fn unknown_provider_metadata(payment: &Payment) -> (Option<String>, Option<String>, i32) {
     let provider = payment.provider.clone().or_else(|| {
         payment.attempts.last().map(|attempt| attempt.provider.clone())
@@ -124,6 +123,7 @@ fn unknown_provider_metadata(payment: &Payment) -> (Option<String>, Option<Strin
     (provider, provider_reference, attempt_count)
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Invoice {
     id: String,
     #[serde(skip)]
