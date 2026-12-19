@@ -1,6 +1,8 @@
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
+type UnknownOutcomeRow = (String, Option<String>, Option<i64>, Option<String>);
+
 async fn setup() -> Option<PgPool> {
     let url = std::env::var("DATABASE_URL").ok()?;
     let pool = PgPoolOptions::new()
@@ -531,7 +533,7 @@ async fn postgres_idempotency_unknown_outcomes_are_never_reclaimed() {
         .await
         .unwrap();
 
-    let visible_unknowns: Vec<(String, Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
+    let visible_unknowns: Vec<UnknownOutcomeRow> = sqlx::query_as(
         "select idempotency_key, payment_reference, amount_minor, currency from idempotency_keys where organization_id = $1 and state = 'unknown'"
     )
     .bind(&org)
