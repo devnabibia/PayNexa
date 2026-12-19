@@ -113,7 +113,7 @@ curl -X POST http://localhost:8080/v1/payments \
 
 ## 7. Read payments and reconciliation
 
-- `GET /v1/idempotency/unknown` — list tenant-scoped payment requests whose provider outcome could not be confirmed after persistence failure. The response contains the idempotency key, a request fingerprint, merchant reference (if supplied), amount, currency, and creation time; it does not include a phone number or the full request body. This requires the `reconciliation:read` scope. Check each idempotency key with the provider before taking any manual action; PayNexa will not automatically retry it.
+- `GET /v1/idempotency/unknown` — list tenant-scoped payment requests whose provider outcome could not be confirmed after persistence failure. The response contains the idempotency key, a request fingerprint, merchant reference (if supplied), amount, currency, and creation time; it does not include a phone number or the full request body. Use a non-sensitive order/reference code here—do not place customer names, phone numbers, or account numbers in the merchant reference. This requires the `reconciliation:read` scope. Check each idempotency key with the provider before taking any manual action; PayNexa will not automatically retry it.
 
 
 - `GET /v1/payments` — list tenant payments
