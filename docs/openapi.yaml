@@ -5,6 +5,9 @@ info:
   description: |
     Sandbox payment orchestration and reconciliation API. Provider adapters are
     simulations and do not move real money. Amounts are integer minor units.
+    When PostgreSQL is configured, authenticated API keys are limited to 120
+    requests per database minute by default. Configure PAYNEXA_RATE_LIMIT_PER_MINUTE
+    to change the per-key limit. Exceeded limits return HTTP 429 and Retry-After.
 servers:
   - url: http://localhost:8080
     description: Local sandbox
