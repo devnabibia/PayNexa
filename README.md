@@ -23,6 +23,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Standalone webhook worker with signed delivery, DNS resolution/IP pinning, redirect blocking, timeouts, and exponential retries
 - Dashboard controls to enable, disable, delete endpoints, and rotate signing secrets
 - Tenant-scoped API key listing, creation, rotation, and revocation; keys are hashed at rest and can be restricted by permission scope
+- Tenant-scoped control-plane audit history for organisation creation, API-key lifecycle, and webhook configuration changes
 - PostgreSQL-backed per-key request throttling (default 120 requests per minute, configurable)
 - Optional PostgreSQL persistence
 
@@ -52,6 +53,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 | GET / POST | `/v1/api-keys` | List key metadata and create a key |
 | POST | `/v1/api-keys/:id/rotate` | Replace a key and revoke the old one atomically |
 | DELETE | `/v1/api-keys/:id` | Revoke an API key |
+| GET | `/v1/audit-logs` | View the latest 100 organisation audit events |
 | GET | `/v1/providers` | List available sandbox providers |
 | POST | `/v1/providers/:id/health` | Set sandbox provider availability |
 | POST / GET | `/v1/invoices` | Create and list invoices |
@@ -63,6 +65,8 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 | GET | `/v1/events` | List signed events |
 | POST / GET | `/v1/webhooks` | Register and list tenant-scoped webhook endpoints |
 | PATCH / DELETE | `/v1/webhooks/:id` | Enable, disable, or delete a webhook endpoint |
+| POST | `/v1/webhooks/:id/rotate-secret` | Rotate the webhook signing secret |
+| GET | `/v1/webhooks/:id/deliveries` | View recent delivery attempts |
 
 ## Roadmap
 
@@ -70,8 +74,8 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 2. Make payment creation and idempotency atomic under concurrent requests.
 3. Complete webhook production hardening: endpoint ownership verification, receiver-side replay protection, operational delivery logs, and a managed worker deployment. Endpoint registration, encrypted secret storage, transactional payment-event fan-out, DNS-pinned SSRF checks, signed delivery, and bounded retries are implemented in code.
 4. Add provider adapter interfaces with explicit sandbox/live modes and secure credential storage.
-5. Add settlement imports, reconciliation rules, exception workflows, and audit trails.
-6. Extend the developer dashboard with authenticated organisation administration, scoped API keys, and usage analytics.
+5. Add settlement imports, richer reconciliation rules, exception workflows, and extend audit coverage for operational events and compliance exports.
+6. Extend the developer dashboard with real user authentication, organisation administration, and usage analytics; scoped API keys are already available.
 7. Add regulated-provider integrations only through approved commercial and compliance arrangements.
 
 ## Development
@@ -107,7 +111,7 @@ Before any live-money integration:
 - Never mark a payment successful based only on a client request. Confirm provider status using authenticated callbacks or provider-side status queries.
 - Encrypt provider secrets using a managed KMS or equivalent; never log credentials or sensitive payment data.
 - Complete webhook endpoint ownership verification, receiver-side replay protection, and operational alerting. Worker-side SSRF protection, bounded retries, signing, and delivery timeouts are implemented.
-- Add audit trails, rate limits, request limits, monitoring, backups, restore tests, and incident procedures.
+- Expand audit coverage to operational and settlement events; add monitoring, backups, restore tests, and incident procedures. PostgreSQL-backed per-key rate limiting is already implemented.
 - Complete provider, legal, security, and regulatory reviews for each operating market.
 
 The ledger schema enforces balanced double-entry postings at transaction commit through deferred PostgreSQL constraint triggers. Every ledger transaction must contain entries, and debit totals must equal credit totals separately for each currency. Ledger entries cannot be moved between journal transactions. Migration `0004_immutable_ledger.sql` also rejects updates and deletions of committed journal headers and entries; corrections must use compensating journal transactions.
@@ -115,7 +119,7 @@ The ledger schema enforces balanced double-entry postings at transaction commit 
 
 ## Dashboard
 
-A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, reconciliation, and API-key creation, scoped permissions, rotation, and revocation.
+A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, reconciliation, API-key creation, scoped permissions, rotation and revocation, webhook management, and tenant-scoped audit history.
 
 ```bash
 cd dashboard
@@ -126,7 +130,7 @@ npm run dev
 
 The dashboard defaults to `http://localhost:8080` for the API. Set `VITE_API_URL` to override it. See [the integration quickstart](docs/quickstart.md) and [OpenAPI contract](docs/openapi.yaml).
 
-The dashboard is an early sandbox console. Webhook endpoint management is available in the Webhooks page. The worker must be run as a separate process with the same database and encryption key as the API. API key lifecycle controls are implemented for PostgreSQL-backed sandbox accounts. Scoped permissions, authenticated organisation onboarding, and real payment-provider connections are not yet implemented.
+The dashboard is an early sandbox console. API-key lifecycle controls, least-privilege scopes, webhook endpoint management, and a read-only audit history page are implemented for PostgreSQL-backed sandbox accounts. The audit page currently records organisation creation, API-key creation/rotation/revocation, and webhook endpoint configuration changes; it is not yet a complete compliance audit of every payment or settlement operation. The worker must be run as a separate process with the same database and encryption key as the API. Real user authentication, provider-side unknown-outcome resolution, and live payment-provider connections are not yet implemented.
 
 
 ### PostgreSQL integration checks
