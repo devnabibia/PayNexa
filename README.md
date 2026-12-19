@@ -17,6 +17,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Invoice reconciliation with PostgreSQL-backed payment/invoice reads and transactional late-invoice matching
 - Currency-mismatch exceptions surfaced for manual review
 - Controlled manual matching for unmatched payments, with currency checks and transactional audit/event records
+- Provider settlement batch imports with duplicate protection, gross/fee/net validation, and line-level payment matching
 - HMAC-SHA256 event signatures
 - Authenticated tenant-scoped webhook endpoint registration and listing
 - AES-256-GCM encryption for endpoint and organisation event-signing secrets (requires stable `WEBHOOK_ENCRYPTION_KEY`)
@@ -25,7 +26,7 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Standalone webhook worker with signed delivery, DNS resolution/IP pinning, redirect blocking, timeouts, and exponential retries
 - Dashboard controls to enable, disable, delete endpoints, and rotate signing secrets
 - Tenant-scoped API key listing, creation, rotation, and revocation; keys are hashed at rest and can be restricted by permission scope
-- Tenant-scoped control-plane audit history for organisation creation, API-key lifecycle, webhook configuration, and automatic/manual reconciliation
+- Tenant-scoped control-plane audit history for organisation creation, API-key lifecycle, webhook configuration, automatic/manual reconciliation, and settlement imports
 - PostgreSQL-backed per-key request throttling (default 120 requests per minute, configurable)
 - Optional PostgreSQL persistence
 
@@ -62,6 +63,8 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 | POST | `/v1/api-keys/:id/rotate` | Replace a key and revoke the old one atomically |
 | DELETE | `/v1/api-keys/:id` | Revoke an API key |
 | GET | `/v1/audit-logs` | View the latest 100 organisation audit events |
+| POST / GET | `/v1/settlements` | Import and list provider settlement batches |
+| GET | `/v1/settlements/:id` | View settlement batch items and matching outcomes |
 | GET | `/v1/providers` | List available sandbox providers |
 | POST | `/v1/providers/:id/health` | Set sandbox provider availability |
 | POST / GET | `/v1/invoices` | Create and list invoices |
@@ -82,7 +85,7 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 2. Make payment creation and idempotency atomic under concurrent requests.
 3. Complete webhook production hardening: endpoint ownership verification, receiver-side replay protection, operational delivery logs, and a managed worker deployment. Endpoint registration, encrypted secret storage, transactional payment-event fan-out, DNS-pinned SSRF checks, signed delivery, and bounded retries are implemented in code.
 4. Add provider adapter interfaces with explicit sandbox/live modes and secure credential storage.
-5. Add settlement imports, richer reconciliation rules, exception workflows, and extend audit coverage for operational events and compliance exports.
+5. Extend settlement reconciliation with reprocessing for late-arriving payments, manual exception resolution, and provider-specific file adapters; initial batch import, duplicate protection, line matching, and audit/event fan-out are implemented.
 6. Extend the developer dashboard with real user authentication, organisation administration, and usage analytics; scoped API keys are already available.
 7. Add regulated-provider integrations only through approved commercial and compliance arrangements.
 
@@ -107,7 +110,7 @@ Migration `0002_typed_financial_schema.sql` introduces the next-stage relational
 
 All monetary values are stored as integer minor units (for example, cents) rather than floating-point numbers. Tenant-owned records carry an organization identifier, and key business references are unique within an organization. Provider credentials are represented as ciphertext bytes; the application must encrypt them with a managed key before live provider credentials are stored.
 
-**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service rebuilds its in-memory read model from typed tables while retaining compatibility-only state in the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, webhook event/outbox insertion, and idempotency response completion in PostgreSQL. An idempotency reservation is never automatically reclaimed: stale reservations or persistence failures after provider execution become `unknown` and require provider-side status review before any manual recovery. Database-backed payment/invoice list and payment detail handlers now query typed tables directly, and reconciliation summaries read typed payment records. Late-invoice reconciliation locks eligible payment and invoice rows, updates invoice balances and payment statuses transactionally, and writes signed webhook events/outbox jobs and audit records in the same transaction. Currency mismatches become reviewable exceptions. The in-memory orchestration and compatibility writes are not yet part of the payment-creation transaction, so this is not yet a fully atomic production payment engine. Migration `0005_webhook_outbox.sql` adds tenant-scoped HTTPS endpoints and deduplicated delivery jobs. Migration `0006_api_key_lifecycle.sql` adds safe key display prefixes, `0007_api_key_scopes.sql` adds least-privilege permission scopes, `0008_api_rate_limits.sql` adds shared request-window storage, `0009_idempotency_outcome_state.sql` prevents automatic retries when a provider result may be uncertain, and `0010_idempotency_recovery_metadata.sql` retains limited investigation metadata (reference, amount, currency) without storing the phone number or full request body; legacy keys retain `*` access for compatibility. Endpoint registration, AES-256-GCM secret encryption, signing-secret rotation, payment-event fan-out, DNS resolution/IP pinning, redirect blocking, signed HTTP delivery, bounded retries, delivery history, and dashboard lifecycle controls are implemented. Endpoint ownership verification, receiver-side replay protection, provider-side unknown-outcome resolution, and production worker deployment remain outstanding. PostgreSQL integration tests verify ledger invariants, immutability, tenant-scoped webhook records, API-key scope/revocation, shared rate limits, unknown-outcome idempotency safety, and queue row-locking semantics; full restart, failure-injection, and concurrent-payment tests remain required.
+**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service rebuilds its in-memory read model from typed tables while retaining compatibility-only state in the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, webhook event/outbox insertion, and idempotency response completion in PostgreSQL. An idempotency reservation is never automatically reclaimed: stale reservations or persistence failures after provider execution become `unknown` and require provider-side status review before any manual recovery. Database-backed payment/invoice list and payment detail handlers now query typed tables directly, and reconciliation summaries read typed payment records. Late-invoice reconciliation locks eligible payment and invoice rows, updates invoice balances and payment statuses transactionally, and writes signed webhook events/outbox jobs and audit records in the same transaction. Currency mismatches become reviewable exceptions. The in-memory orchestration and compatibility writes are not yet part of the payment-creation transaction, so this is not yet a fully atomic production payment engine. Migration `0005_webhook_outbox.sql` adds tenant-scoped HTTPS endpoints and deduplicated delivery jobs. Migration `0006_api_key_lifecycle.sql` adds safe key display prefixes, `0007_api_key_scopes.sql` adds least-privilege permission scopes, `0008_api_rate_limits.sql` adds shared request-window storage, `0009_idempotency_outcome_state.sql` prevents automatic retries when a provider result may be uncertain, and `0010_idempotency_recovery_metadata.sql` retains limited investigation metadata (reference, amount, currency) without storing the phone number or full request body; legacy keys retain `*` access for compatibility. Endpoint registration, AES-256-GCM secret encryption, signing-secret rotation, payment-event fan-out, DNS resolution/IP pinning, redirect blocking, signed HTTP delivery, bounded retries, delivery history, and dashboard lifecycle controls are implemented. Endpoint ownership verification, receiver-side replay protection, provider-side unknown-outcome resolution, and production worker deployment remain outstanding. Migration `0011_organisation_event_secret_ciphertext.sql` moves organisation event-signing secrets into AES-256-GCM encrypted storage and removes migrated plaintext JSONB values. Migration `0012_provider_settlements.sql` adds tenant-scoped settlement batches and line-level matching results. PostgreSQL integration tests verify ledger invariants, immutability, tenant-scoped webhook records, API-key scope/revocation, shared rate limits, unknown-outcome idempotency safety, queue row-locking semantics, and settlement matching; full restart, failure-injection, and concurrent-payment tests remain required.
 
 ## Security and production-readiness gates
 
@@ -127,7 +130,7 @@ The ledger schema enforces balanced double-entry postings at transaction commit 
 
 ## Dashboard
 
-A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, reconciliation, API-key creation, scoped permissions, rotation and revocation, webhook management, and tenant-scoped audit history.
+A React + TypeScript operations dashboard lives in `dashboard/`. It provides sandbox organisation onboarding, payment and invoice views, provider health, invoice reconciliation, API-key creation, scoped permissions, rotation and revocation, webhook management, tenant-scoped audit history, and provider settlement batch import and review.
 
 ```bash
 cd dashboard
@@ -138,7 +141,7 @@ npm run dev
 
 The dashboard defaults to `http://localhost:8080` for the API. Set `VITE_API_URL` to override it. See [the integration quickstart](docs/quickstart.md) and [OpenAPI contract](docs/openapi.yaml).
 
-The dashboard is an early sandbox console. API-key lifecycle controls, least-privilege scopes, webhook endpoint management, and a read-only audit history page are implemented for PostgreSQL-backed sandbox accounts. The audit page records organisation creation, API-key creation/rotation/revocation, webhook endpoint configuration changes, automatic late-invoice reconciliation, and manual payment matching; it is not yet a complete compliance audit of every payment or settlement operation. The worker must be run as a separate process with the same database and encryption key as the API. Real user authentication, provider-side unknown-outcome resolution, and live payment-provider connections are not yet implemented.
+The dashboard is an early sandbox console. API-key lifecycle controls, least-privilege scopes, webhook endpoint management, a read-only audit history page, and the initial settlement import/list/detail API are implemented for PostgreSQL-backed sandbox accounts. The audit page records organisation creation, API-key creation/rotation/revocation, webhook endpoint configuration changes, automatic late-invoice reconciliation, and manual payment matching; it is not yet a complete compliance audit of every payment or settlement operation. The worker must be run as a separate process with the same database and encryption key as the API. Real user authentication, provider-side unknown-outcome resolution, and live payment-provider connections are not yet implemented.
 
 
 ### PostgreSQL integration checks
