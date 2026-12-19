@@ -18,7 +18,7 @@ use url::Url;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower_http::cors::CorsLayer;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -576,6 +576,34 @@ struct NewApiKey {
     scopes: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct SettlementImport {
+    provider: String,
+    batch_reference: String,
+    currency: String,
+    #[serde(default)]
+    settlement_date: Option<String>,
+    items: Vec<SettlementItemInput>,
+}
+
+#[derive(Clone, Deserialize)]
+struct SettlementItemInput {
+    provider_reference: String,
+    gross_amount_minor: i64,
+    fee_amount_minor: i64,
+    net_amount_minor: i64,
+    #[serde(default)]
+    currency: Option<String>,
+}
+
+struct PreparedSettlementItem {
+    id: uuid::Uuid,
+    input: SettlementItemInput,
+    currency: String,
+    payment_id: Option<String>,
+    status: String,
+}
+
 const API_SCOPES: &[&str] = &[
     "api_keys:read", "api_keys:write",
     "payments:read", "payments:write",
@@ -585,6 +613,7 @@ const API_SCOPES: &[&str] = &[
     "events:read",
     "webhooks:read", "webhooks:write",
     "audit_logs:read",
+    "settlements:read", "settlements:write",
 ];
 
 fn normalise_scopes(requested: &[String]) -> Result<Vec<String>, ApiErr> {
@@ -645,6 +674,11 @@ fn required_scope(method: &Method, path: &str) -> Option<&'static str> {
     }
     if path == "/v1/audit-logs" && method == Method::GET {
         return Some("audit_logs:read");
+    }
+    if path == "/v1/settlements" || path.starts_with("/v1/settlements/") {
+        if method == Method::GET { return Some("settlements:read"); }
+        if method == Method::POST { return Some("settlements:write"); }
+        return None;
     }
     if path.starts_with("/v1/webhooks") {
         if method == Method::GET { return Some("webhooks:read"); }
@@ -1635,6 +1669,282 @@ async fn h_recon_match(
     }))
 }
 
+fn valid_settlement_currency(value: &str) -> bool {
+    value.len() == 3 && value.bytes().all(|byte| byte.is_ascii_uppercase())
+}
+
+fn valid_settlement_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            index == 4 || index == 7 || byte.is_ascii_digit()
+        })
+}
+
+async fn h_settlement_import(
+    State(a): State<App>,
+    h: HeaderMap,
+    Json(body): Json<SettlementImport>,
+) -> Out {
+    let org = { let store = a.lock(); auth(&store, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "settlement imports require PostgreSQL".into(),
+    ))?;
+
+    let provider = body.provider.trim().to_ascii_lowercase();
+    if !["mpesa", "airtel", "card"].contains(&provider.as_str()) {
+        return Err(bad("provider must be mpesa, airtel, or card"));
+    }
+    let batch_reference = body.batch_reference.trim();
+    if batch_reference.is_empty() || batch_reference.len() > 120
+        || batch_reference.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(bad("batch_reference must be 1-120 printable characters"));
+    }
+    let currency = body.currency.trim().to_ascii_uppercase();
+    if !valid_settlement_currency(&currency) {
+        return Err(bad("currency must be a three-letter uppercase ISO code"));
+    }
+    if body.items.is_empty() || body.items.len() > 1000 {
+        return Err(bad("settlement import must contain 1-1000 items"));
+    }
+    if let Some(date) = body.settlement_date.as_deref() {
+        if !valid_settlement_date(date) {
+            return Err(bad("settlement_date must use YYYY-MM-DD format"));
+        }
+    }
+
+    let secret = {
+        let store = a.lock();
+        store.orgs.get(&org).map(|record| record.secret.clone()).unwrap_or_default()
+    };
+    if secret.is_empty() {
+        return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "organisation event-signing secret is unavailable".into()));
+    }
+
+    let mut seen_references = HashSet::with_capacity(body.items.len());
+    let mut gross_total = 0_i64;
+    let mut fee_total = 0_i64;
+    let mut net_total = 0_i64;
+    let mut prepared = Vec::with_capacity(body.items.len());
+    let mut matched_count = 0_i64;
+    let mut unmatched_count = 0_i64;
+    let mut amount_mismatch_count = 0_i64;
+    let mut currency_mismatch_count = 0_i64;
+    let mut ambiguous_count = 0_i64;
+    let mut exception_count = 0_i64;
+
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start settlement import".into()))?;
+    let batch_exists: bool = sqlx::query_scalar(
+        "select exists(select 1 from settlement_batches where organization_id = $1 and provider = $2 and batch_reference = $3)"
+    ).bind(&org).bind(&provider).bind(batch_reference).fetch_one(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not check settlement batch".into()))?;
+    if batch_exists {
+        return Err(ApiErr(StatusCode::CONFLICT, "this provider settlement batch has already been imported".into()));
+    }
+
+    for item in body.items {
+        let provider_reference = item.provider_reference.trim();
+        if provider_reference.is_empty() || provider_reference.len() > 160
+            || provider_reference.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(bad("each provider_reference must be 1-160 printable characters"));
+        }
+        if !seen_references.insert(provider_reference.to_string()) {
+            return Err(bad("a settlement batch cannot contain duplicate provider references"));
+        }
+        if item.gross_amount_minor <= 0 || item.fee_amount_minor < 0 || item.net_amount_minor < 0
+            || item.gross_amount_minor.checked_sub(item.fee_amount_minor) != Some(item.net_amount_minor) {
+            return Err(bad("each settlement item must have positive gross, non-negative fee, and net equal to gross minus fee"));
+        }
+        gross_total = gross_total.checked_add(item.gross_amount_minor)
+            .ok_or_else(|| bad("settlement gross total exceeds the supported amount"))?;
+        fee_total = fee_total.checked_add(item.fee_amount_minor)
+            .ok_or_else(|| bad("settlement fee total exceeds the supported amount"))?;
+        net_total = net_total.checked_add(item.net_amount_minor)
+            .ok_or_else(|| bad("settlement net total exceeds the supported amount"))?;
+
+        let item_currency = item.currency.as_deref().unwrap_or(&currency).trim().to_ascii_uppercase();
+        if !valid_settlement_currency(&item_currency) {
+            return Err(bad("each settlement item currency must be a three-letter uppercase ISO code"));
+        }
+
+        let matches: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "select id, amount_minor, trim(currency), status from payments \
+             where organization_id = $1 and provider = $2 and provider_reference = $3 \
+             for update"
+        ).bind(&org).bind(&provider).bind(provider_reference).fetch_all(&mut *tx).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not match settlement item to a payment".into()))?;
+
+        let (payment_id, status) = match matches.as_slice() {
+            [] => { unmatched_count += 1; (None, "missing_payment") }
+            [one] => {
+                let payment_id = Some(one.0.clone());
+                if one.3 != "succeeded" {
+                    exception_count += 1;
+                    (payment_id, "exception")
+                } else if item_currency != currency || item_currency != one.2 {
+                    currency_mismatch_count += 1;
+                    (payment_id, "currency_mismatch")
+                } else if one.1 != item.gross_amount_minor {
+                    amount_mismatch_count += 1;
+                    (payment_id, "amount_mismatch")
+                } else {
+                    matched_count += 1;
+                    (payment_id, "matched")
+                }
+            }
+            _ => { ambiguous_count += 1; (None, "ambiguous_payment") }
+        };
+
+        prepared.push(PreparedSettlementItem {
+            id: uuid::Uuid::new_v4(),
+            input: item,
+            currency: item_currency,
+            payment_id,
+            status: status.into(),
+        });
+    }
+
+    let batch_status = if matched_count == prepared.len() as i64 { "matched" } else { "needs_review" };
+    let batch_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "insert into settlement_batches (id, organization_id, provider, batch_reference, currency, settlement_date, item_count, gross_amount_minor, fee_amount_minor, net_amount_minor, status) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+    ).bind(batch_id).bind(&org).bind(&provider).bind(batch_reference).bind(&currency)
+        .bind(body.settlement_date.as_deref()).bind(prepared.len() as i32)
+        .bind(gross_total).bind(fee_total).bind(net_total).bind(batch_status)
+        .execute(&mut *tx).await.map_err(|error| {
+            if error.as_database_error().is_some_and(|database| database.code().as_deref() == Some("23505")) {
+                ApiErr(StatusCode::CONFLICT, "settlement batch or provider references have already been imported".into())
+            } else {
+                ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not save settlement batch".into())
+            }
+        })?;
+
+    for item in &prepared {
+        sqlx::query(
+            "insert into settlement_items (id, organization_id, batch_id, provider, payment_id, provider_reference, gross_amount_minor, fee_amount_minor, net_amount_minor, currency, match_status) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+        ).bind(item.id).bind(&org).bind(batch_id).bind(&provider).bind(&item.payment_id)
+            .bind(item.input.provider_reference.trim()).bind(item.input.gross_amount_minor)
+            .bind(item.input.fee_amount_minor).bind(item.input.net_amount_minor)
+            .bind(&item.currency).bind(&item.status)
+            .execute(&mut *tx).await.map_err(|error| {
+                if error.as_database_error().is_some_and(|database| database.code().as_deref() == Some("23505")) {
+                    ApiErr(StatusCode::CONFLICT, "a provider transaction has already been included in another settlement batch".into())
+                } else {
+                    ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not save settlement item".into())
+                }
+            })?;
+    }
+
+    let event_type = "settlement.batch.imported";
+    let event_body = json!({
+        "type": event_type,
+        "created_at": now(),
+        "data": {
+            "batch_id": batch_id,
+            "provider": provider,
+            "batch_reference": batch_reference,
+            "currency": currency,
+            "item_count": prepared.len(),
+            "gross_amount_minor": gross_total,
+            "fee_amount_minor": fee_total,
+            "net_amount_minor": net_total,
+            "status": batch_status,
+            "matched": matched_count,
+            "missing_payment": unmatched_count,
+            "amount_mismatch": amount_mismatch_count,
+            "currency_mismatch": currency_mismatch_count,
+            "ambiguous_payment": ambiguous_count,
+            "exception": exception_count
+        }
+    }).to_string();
+    let event = Event {
+        id: uid("evt"), org: org.clone(), r#type: event_type.into(),
+        signature: sign(&secret, &event_body), body: event_body.clone(),
+    };
+    let payload: Value = serde_json::from_str(&event_body)
+        .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode settlement event".into()))?;
+    sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, $3, $4, $5)")
+        .bind(&event.id).bind(&org).bind(event_type).bind(payload).bind(&event.signature)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist settlement event".into()))?;
+    sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) select $1, organization_id, id, $2 from webhook_endpoints where organization_id = $3 and enabled = true and (cardinality(event_types) = 0 or $4 = any(event_types)) on conflict (endpoint_id, event_id) do nothing")
+        .bind(uuid::Uuid::new_v4()).bind(&event.id).bind(&org).bind(event_type)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not queue settlement event".into()))?;
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'settlement.batch.imported', 'settlement_batch', $3, $4)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(batch_id.to_string())
+        .bind(json!({ "provider": provider, "batch_reference": batch_reference, "item_count": prepared.len(), "status": batch_status, "gross_amount_minor": gross_total, "fee_amount_minor": fee_total, "net_amount_minor": net_total }))
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit settlement import".into()))?;
+
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit settlement import".into()))?;
+
+    {
+        let mut store = a.lock();
+        store.touch("event", event.id.clone());
+        store.events.push(event);
+    }
+    a.flush().await;
+
+    ok(StatusCode::CREATED, json!({
+        "id": batch_id,
+        "provider": provider,
+        "batch_reference": batch_reference,
+        "currency": currency,
+        "item_count": prepared.len(),
+        "gross_amount_minor": gross_total,
+        "fee_amount_minor": fee_total,
+        "net_amount_minor": net_total,
+        "status": batch_status,
+        "matched": matched_count,
+        "missing_payment": unmatched_count,
+        "amount_mismatch": amount_mismatch_count,
+        "currency_mismatch": currency_mismatch_count,
+        "ambiguous_payment": ambiguous_count,
+        "exception": exception_count
+    }))
+}
+
+async fn h_settlements(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = { let store = a.lock(); auth(&store, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "settlement history requires PostgreSQL".into(),
+    ))?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object(            'id', b.id, 'provider', b.provider, 'batch_reference', b.batch_reference,            'currency', trim(b.currency), 'settlement_date', b.settlement_date,            'item_count', b.item_count, 'gross_amount_minor', b.gross_amount_minor,            'fee_amount_minor', b.fee_amount_minor, 'net_amount_minor', b.net_amount_minor,            'status', b.status, 'created_at', b.created_at,            'matched_count', count(*) filter (where i.match_status = 'matched'),            'review_count', count(*) filter (where i.match_status <> 'matched')         ) from settlement_batches b join settlement_items i           on i.batch_id = b.id and i.organization_id = b.organization_id         where b.organization_id = $1         group by b.id order by b.created_at desc limit 100"
+    ).bind(&org).fetch_all(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load settlement batches".into()))?;
+    ok(StatusCode::OK, rows)
+}
+
+async fn h_settlement_get(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -> Out {
+    let org = { let store = a.lock(); auth(&store, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "settlement details require PostgreSQL".into(),
+    ))?;
+    let batch_id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiErr(StatusCode::NOT_FOUND, "settlement batch not found".into()))?;
+    let batch: Option<Value> = sqlx::query_scalar(
+        "select jsonb_build_object(            'id', id, 'provider', provider, 'batch_reference', batch_reference,            'currency', trim(currency), 'settlement_date', settlement_date,            'item_count', item_count, 'gross_amount_minor', gross_amount_minor,            'fee_amount_minor', fee_amount_minor, 'net_amount_minor', net_amount_minor,            'status', status, 'created_at', created_at         ) from settlement_batches where id = $1 and organization_id = $2"
+    ).bind(batch_id).bind(&org).fetch_optional(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load settlement batch".into()))?;
+    let batch = batch.ok_or(ApiErr(StatusCode::NOT_FOUND, "settlement batch not found".into()))?;
+    let items: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object(            'id', id, 'payment_id', payment_id, 'provider_reference', provider_reference,            'gross_amount_minor', gross_amount_minor, 'fee_amount_minor', fee_amount_minor,            'net_amount_minor', net_amount_minor, 'currency', trim(currency),            'match_status', match_status, 'created_at', created_at         ) from settlement_items where organization_id = $1 and batch_id = $2         order by created_at, id"
+    ).bind(&org).bind(batch_id).fetch_all(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load settlement items".into()))?;
+    ok(StatusCode::OK, json!({ "batch": batch, "items": items }))
+}
+
 async fn h_events(State(a): State<App>, h: HeaderMap) -> Out {
     let s = a.lock();
     let org = auth(&s, &h)?;
@@ -1768,6 +2078,8 @@ fn router(app: App) -> Router {
         .route("/v1/idempotency/unknown", get(h_unknown_idempotency))
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/reconciliation/:id/match", post(h_recon_match))
+        .route("/v1/settlements", get(h_settlements).post(h_settlement_import))
+        .route("/v1/settlements/:id", get(h_settlement_get))
         .route("/v1/events", get(h_events))
         .route("/v1/audit-logs", get(h_audit_logs))
         .route("/v1/webhooks", get(h_webhook_list).post(h_webhook_create))
@@ -1828,6 +2140,8 @@ mod tests {
         assert_eq!(required_scope(&Method::POST, "/v1/api-keys/abc/rotate"), Some("api_keys:write"));
         assert_eq!(required_scope(&Method::GET, "/v1/webhooks/abc/deliveries"), Some("webhooks:read"));
         assert_eq!(required_scope(&Method::GET, "/v1/audit-logs"), Some("audit_logs:read"));
+        assert_eq!(required_scope(&Method::GET, "/v1/settlements"), Some("settlements:read"));
+        assert_eq!(required_scope(&Method::POST, "/v1/settlements/import"), Some("settlements:write"));
         assert_eq!(required_scope(&Method::POST, "/v1/reconciliation/pay_123/match"), Some("reconciliation:write"));
         assert_eq!(required_scope(&Method::POST, "/v1/audit-logs"), None);
         assert_eq!(required_scope(&Method::GET, "/v1/idempotency/unknown"), Some("reconciliation:read"));
