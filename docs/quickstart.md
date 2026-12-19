@@ -99,7 +99,9 @@ curl -X POST http://localhost:8080/v1/invoices \
 
 ## 6. Initiate a sandbox payment
 
-Use a unique idempotency key for each logical payment. Repeating the same key and same request returns the original payment; reusing that key with a different payload returns HTTP 409:
+Use a unique idempotency key for each logical payment. Repeating a completed request with the same key and payload returns the original payment; reusing that key with a different payload returns HTTP 409. A duplicate while the original request is processing also returns HTTP 409.
+
+If the provider call may have run but PostgreSQL could not commit the result, PayNexa keeps the reservation in an `unknown` state. A reservation still in `processing` for more than five minutes is also changed to `unknown`. Reusing an unknown key will **not** start another provider attempt. Check the provider's status through its official status-query/support channel and resolve the payment operationally before taking any further action. A self-service unknown-outcome recovery endpoint is not implemented yet:
 
 ```bash
 curl -X POST http://localhost:8080/v1/payments \
@@ -157,7 +159,7 @@ When PostgreSQL is configured, authenticated API keys are limited to **120 reque
 
 ## Production limitations
 
-Do not use this prototype to collect real customer funds. Before production, PayNexa still needs durable database-backed domain repositories, atomic cross-instance idempotency, authenticated organisation onboarding, outbound webhook delivery with retries, provider callback verification, live provider certification, observability, backup/restore testing, independent security review, and legal/regulatory review for each market. Use licensed payment providers and obtain required approvals before processing live transactions.
+Do not use this prototype to collect real customer funds. Before production, PayNexa still needs durable database-backed domain repositories, unknown-outcome recovery and reconciliation, authenticated organisation onboarding, provider callback verification, live provider certification, observability, backup/restore testing, independent security review, and legal/regulatory review for each market. Use licensed payment providers and obtain required approvals before processing live transactions.
 
 
 ## Webhook delivery worker
