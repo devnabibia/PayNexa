@@ -507,11 +507,14 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
 
         if payment.status == "succeeded" {
             if let Some(reference) = payment.reference.as_deref() {
-                let invoice = sqlx::query_as::<_, (String, i64, i64)>(
-                    "select id, amount_minor, amount_paid_minor from invoices where organization_id = $1 and reference = $2 for update"
+                let invoice = sqlx::query_as::<_, (String, i64, i64, String)>(
+                    "select id, amount_minor, amount_paid_minor, currency::text from invoices where organization_id = $1 and reference = $2 for update"
                 ).bind(&org).bind(reference).fetch_optional(&mut *tx).await
                     .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not reconcile invoice".into()))?;
-                if let Some((id, amount, paid)) = invoice {
+                if let Some((id, amount, paid, currency)) = invoice {
+                    if currency.trim() != payment.currency {
+                        return Err(ApiErr(StatusCode::CONFLICT, "payment currency does not match invoice currency".into()));
+                    }
                     invoice_id = Some(id);
                     let total = paid.saturating_add(payment.amount);
                     reconciliation = (if payment.amount == amount.saturating_sub(paid) { "matched" }
