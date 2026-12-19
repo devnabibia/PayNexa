@@ -226,8 +226,9 @@ paths:
   /v1/reconciliation/run:
     post:
       summary: Re-run unmatched reconciliation
+      description: PostgreSQL-backed runs lock eligible payments and invoices, update invoice balances and payment reconciliation status in one transaction, and record signed webhook events plus audit entries. Currency mismatches are marked as exceptions for manual review.
       responses:
-        '200': { description: Number of payments rechecked }
+        '200': { description: Number of payments rechecked and persisted }
   /v1/events:
     get:
       summary: List generated signed event records
