@@ -470,7 +470,7 @@ async fn postgres_idempotency_unknown_outcomes_are_never_reclaimed() {
     let key = format!("payment_{}", Uuid::new_v4().simple());
     let request_hash = format!("request_hash_{}", Uuid::new_v4().simple());
 
-    sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state) values ($1, $2, $3, 'processing')")
+    sqlx::query("insert into idempotency_keys (organization_id, idempotency_key, request_hash, state, payment_reference, amount_minor, currency) values ($1, $2, $3, 'processing', 'ORDER-123', 4200, 'KES')")
         .bind(&org)
         .bind(&key)
         .bind(&request_hash)
@@ -531,12 +531,16 @@ async fn postgres_idempotency_unknown_outcomes_are_never_reclaimed() {
         .await
         .unwrap();
 
-    let visible_unknowns: Vec<String> = sqlx::query_scalar(
-        "select idempotency_key from idempotency_keys where organization_id = $1 and state = 'unknown'"
+    let visible_unknowns: Vec<(String, Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
+        "select idempotency_key, payment_reference, amount_minor, currency from idempotency_keys where organization_id = $1 and state = 'unknown'"
     )
     .bind(&org)
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(visible_unknowns, vec![key], "unknown outcome list must be tenant-scoped");
+    assert_eq!(visible_unknowns.len(), 1, "unknown outcome list must be tenant-scoped");
+    assert_eq!(visible_unknowns[0].0, key);
+    assert_eq!(visible_unknowns[0].1.as_deref(), Some("ORDER-123"));
+    assert_eq!(visible_unknowns[0].2, Some(4200));
+    assert_eq!(visible_unknowns[0].3.as_deref(), Some("KES"));
 }
