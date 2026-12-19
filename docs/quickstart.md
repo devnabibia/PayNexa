@@ -101,3 +101,33 @@ The worker retries failed requests with bounded backoff. Endpoint verification a
 ## Production limitations
 
 Do not use this prototype to collect real customer funds. Before production, PayNexa still needs durable database-backed domain repositories, atomic cross-instance idempotency, credential rotation and revocation, authenticated organisation onboarding, outbound webhook delivery with retries, provider callback verification, live provider certification, observability, backup/restore testing, independent security review, and legal/regulatory review for each market. Use licensed payment providers and obtain required approvals before processing live transactions.
+
+
+## Webhook delivery worker
+
+The API requires PostgreSQL and `WEBHOOK_ENCRYPTION_KEY` (64 hexadecimal characters representing 32 random bytes) to register endpoints. Generate a key with:
+
+```powershell
+$bytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
+```
+
+Use the same key for the API and worker. Losing or changing it makes existing endpoint secrets undecryptable; rotate endpoint secrets as part of a controlled key-rotation procedure.
+
+Run the worker in a second terminal:
+
+```bash
+cargo run --release --bin webhook_worker
+```
+
+The worker polls PostgreSQL, claims jobs with `FOR UPDATE SKIP LOCKED`, sends the JSON event body, and signs the exact body bytes using HMAC-SHA256 over `timestamp.body`. Headers:
+
+- `PayNexa-Event`: event type
+- `PayNexa-Delivery`: stable delivery ID (use it as the receiver idempotency key)
+- `PayNexa-Timestamp`: Unix timestamp in seconds
+- `PayNexa-Signature`: `t=<timestamp>,v1=<hex HMAC>`
+
+The receiver should reject stale timestamps, compare signatures in constant time, and deduplicate delivery IDs. Receiver-side replay protection is not supplied by the sender.
+
+On Render, the current Blueprint intentionally does not create a worker because background workers are not available on the Free compute plan. Create a separate Background Worker using the same repository/branch and Dockerfile, set the Docker command to `/usr/local/bin/webhook_worker`, and attach the same `DATABASE_URL` and `WEBHOOK_ENCRYPTION_KEY` values as the API. This requires paid worker compute. The API/dashboard can still be deployed independently for sandbox exploration, but webhook deliveries remain queued until a worker is running.
