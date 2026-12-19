@@ -146,7 +146,7 @@ All these endpoints require the bearer API key.
 
 ## 9. Import a provider settlement batch
 
-Settlement imports require PostgreSQL and an API key with `settlements:write`. Each line contains the provider transaction reference and amounts in minor units. Gross minus fee must equal net. PayNexa matches the provider reference against successful payments for the same organisation and provider.
+Settlement imports require PostgreSQL and an API key with `settlements:write`. In the dashboard, choose a CSV file or edit the parsed JSON lines before submitting. The downloadable `/settlement-template.csv` shows the required headers. The parser accepts CSV files up to 2 MB and 1,000 records. Each line contains the provider transaction reference and amounts in minor units. Gross minus fee must equal net. PayNexa matches the provider reference against successful payments for the same organisation and provider.
 
 ```bash
 curl http://localhost:8080/v1/settlements \
