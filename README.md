@@ -80,7 +80,7 @@ Migration `0002_typed_financial_schema.sql` introduces the next-stage relational
 
 All monetary values are stored as integer minor units (for example, cents) rather than floating-point numbers. Tenant-owned records carry an organization identifier, and key business references are unique within an organization. Provider credentials are represented as ciphertext bytes; the application must encrypt them with a managed key before live provider credentials are stored.
 
-**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service now rebuilds its in-memory read model from the typed organisation, key, invoice, payment, attempt, and idempotency tables, while still loading compatibility-only state from the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Webhook delivery is still not implemented. PostgreSQL integration tests currently verify the database ledger constraints; full restart, failure-injection, and concurrent-payment tests remain required.
+**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service now rebuilds its in-memory read model from the typed organisation, key, invoice, payment, attempt, and idempotency tables, while still loading compatibility-only state from the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Webhook delivery is still not implemented. PostgreSQL integration tests verify balanced journals and reject updates/deletions of committed ledger headers and entries; full restart, failure-injection, and concurrent-payment tests remain required.
 
 ## Security and production-readiness gates
 
@@ -95,7 +95,7 @@ Before any live-money integration:
 - Add audit trails, rate limits, request limits, monitoring, backups, restore tests, and incident procedures.
 - Complete provider, legal, security, and regulatory reviews for each operating market.
 
-The ledger schema enforces balanced double-entry postings at transaction commit through deferred PostgreSQL constraint triggers. Every ledger transaction must contain entries, and debit totals must equal credit totals separately for each currency. Ledger entries cannot be moved between journal transactions.
+The ledger schema enforces balanced double-entry postings at transaction commit through deferred PostgreSQL constraint triggers. Every ledger transaction must contain entries, and debit totals must equal credit totals separately for each currency. Ledger entries cannot be moved between journal transactions. Migration `0004_immutable_ledger.sql` also rejects updates and deletions of committed journal headers and entries; corrections must use compensating journal transactions.
 
 
 ## Dashboard
@@ -118,7 +118,8 @@ The dashboard is an early sandbox console. Webhook delivery, production-grade ke
 
 The Rust CI job runs against PostgreSQL 16. The integration test in
 `tests/postgres_ledger.rs` applies the real migrations and verifies that the
-database rejects empty journals and unbalanced debit/credit totals, while
-accepting balanced entries across multiple currencies. These checks validate
-the database constraint trigger; they do not replace end-to-end payment,
-restart-recovery, or concurrency testing.
+database rejects empty journals and unbalanced debit/credit totals, accepts
+balanced entries across multiple currencies, and prevents updates or deletions
+of committed ledger records. Corrections must be represented by compensating
+journals. These checks do not replace end-to-end payment, restart-recovery, or
+concurrency testing.
