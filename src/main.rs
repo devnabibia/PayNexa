@@ -1805,25 +1805,30 @@ async fn h_settlement_import(
         ).bind(&org).bind(&provider).bind(provider_reference).fetch_all(&mut *tx).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not match settlement item to a payment".into()))?;
 
-        let (payment_id, status) = match matches.as_slice() {
-            [] => { unmatched_count += 1; (None, "missing_payment") }
-            [one] => {
-                let payment_id = Some(one.0.clone());
-                if one.3 != "succeeded" {
-                    exception_count += 1;
-                    (payment_id, "exception")
-                } else if item_currency != currency || item_currency != one.2 {
-                    currency_mismatch_count += 1;
-                    (payment_id, "currency_mismatch")
-                } else if one.1 != item.gross_amount_minor {
-                    amount_mismatch_count += 1;
-                    (payment_id, "amount_mismatch")
-                } else {
-                    matched_count += 1;
-                    (payment_id, "matched")
+        let (payment_id, status) = if item_currency != currency {
+            currency_mismatch_count += 1;
+            (None, "currency_mismatch")
+        } else {
+            match matches.as_slice() {
+                [] => { unmatched_count += 1; (None, "missing_payment") }
+                [one] => {
+                    let payment_id = Some(one.0.clone());
+                    if one.2 != item_currency {
+                        currency_mismatch_count += 1;
+                        (payment_id, "currency_mismatch")
+                    } else if one.3 != "succeeded" {
+                        exception_count += 1;
+                        (payment_id, "exception")
+                    } else if one.1 != item.gross_amount_minor {
+                        amount_mismatch_count += 1;
+                        (payment_id, "amount_mismatch")
+                    } else {
+                        matched_count += 1;
+                        (payment_id, "matched")
+                    }
                 }
+                _ => { ambiguous_count += 1; (None, "ambiguous_payment") }
             }
-            _ => { ambiguous_count += 1; (None, "ambiguous_payment") }
         };
 
         prepared.push(PreparedSettlementItem {
@@ -2162,13 +2167,18 @@ async fn h_settlement_reprocess(
             .fetch_all(&mut *tx).await
             .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not recheck settlement payment".into()))?;
 
-        let (payment_id, status) = match matches.as_slice() {
-            [] => { still_missing += 1; (None, "missing_payment") }
-            [one] if one.3 != "succeeded" => { exceptions += 1; (Some(one.0.clone()), "exception") }
-            [one] if item_currency.as_str() != batch_currency.as_str() || one.2.as_str() != item_currency.as_str() => { currency_mismatches += 1; (Some(one.0.clone()), "currency_mismatch") }
-            [one] if one.1 != *gross_amount => { amount_mismatches += 1; (Some(one.0.clone()), "amount_mismatch") }
-            [one] => { newly_matched += 1; (Some(one.0.clone()), "matched") }
-            _ => { ambiguous += 1; (None, "ambiguous_payment") }
+        let (payment_id, status) = if item_currency.as_str() != batch_currency.as_str() {
+            currency_mismatches += 1;
+            (None, "currency_mismatch")
+        } else {
+            match matches.as_slice() {
+                [] => { still_missing += 1; (None, "missing_payment") }
+                [one] if one.2.as_str() != item_currency.as_str() => { currency_mismatches += 1; (Some(one.0.clone()), "currency_mismatch") }
+                [one] if one.3 != "succeeded" => { exceptions += 1; (Some(one.0.clone()), "exception") }
+                [one] if one.1 != *gross_amount => { amount_mismatches += 1; (Some(one.0.clone()), "amount_mismatch") }
+                [one] => { newly_matched += 1; (Some(one.0.clone()), "matched") }
+                _ => { ambiguous += 1; (None, "ambiguous_payment") }
+            }
         };
 
         sqlx::query(
@@ -2774,6 +2784,7 @@ mod tests {
                 SettlementItemInput { provider_reference: "SET-CURRENCY".into(), gross_amount_minor: 700, fee_amount_minor: 20, net_amount_minor: 680, currency: Some("USD".into()) },
                 SettlementItemInput { provider_reference: "SET-AMBIGUOUS".into(), gross_amount_minor: 300, fee_amount_minor: 10, net_amount_minor: 290, currency: None },
                 SettlementItemInput { provider_reference: "SET-FAILED".into(), gross_amount_minor: 200, fee_amount_minor: 5, net_amount_minor: 195, currency: None },
+                SettlementItemInput { provider_reference: "SET-CURRENCY-MISSING".into(), gross_amount_minor: 50, fee_amount_minor: 0, net_amount_minor: 50, currency: Some("USD".into()) },
             ],
         }
     }
@@ -2819,28 +2830,32 @@ mod tests {
         ).await.unwrap();
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(body["status"], "needs_review");
-        assert_eq!(body["item_count"], 6);
-        assert_eq!(body["gross_amount_minor"], 3900);
+        assert_eq!(body["item_count"], 7);
+        assert_eq!(body["gross_amount_minor"], 3950);
         assert_eq!(body["fee_amount_minor"], 85);
-        assert_eq!(body["net_amount_minor"], 3815);
+        assert_eq!(body["net_amount_minor"], 3865);
         assert_eq!(body["matched"], 1);
         assert_eq!(body["missing_payment"], 1);
         assert_eq!(body["amount_mismatch"], 1);
-        assert_eq!(body["currency_mismatch"], 1);
+        assert_eq!(body["currency_mismatch"], 2);
         assert_eq!(body["ambiguous_payment"], 1);
+        let orphan_currency_status: String = sqlx::query_scalar(
+            "select match_status from settlement_items where organization_id=$1 and provider_reference='SET-CURRENCY-MISSING'"
+        ).bind(&org).fetch_one(&db).await.unwrap();
+        assert_eq!(orphan_currency_status, "currency_mismatch");
         assert_eq!(body["exception"], 1);
 
         let batch_id = body["id"].as_str().unwrap().to_string();
         let item_rows: Vec<(String, i64)> = sqlx::query_as(
             "select match_status, count(*) from settlement_items where organization_id=$1 and batch_id=$2 group by match_status"
         ).bind(&org).bind(uuid::Uuid::parse_str(&batch_id).unwrap()).fetch_all(&db).await.unwrap();
-        assert_eq!(item_rows.iter().map(|(_, count)| *count).sum::<i64>(), 6);
+        assert_eq!(item_rows.iter().map(|(_, count)| *count).sum::<i64>(), 7);
 
         let (detail_status, Json(detail)) = h_settlement_get(
             State(app.clone()), headers.clone(), Path(batch_id.clone()),
         ).await.unwrap();
         assert_eq!(detail_status, StatusCode::OK);
-        assert_eq!(detail["items"].as_array().unwrap().len(), 6);
+        assert_eq!(detail["items"].as_array().unwrap().len(), 7);
 
         let (list_status, Json(list)) = h_settlements(State(app.clone()), headers.clone()).await.unwrap();
         assert_eq!(list_status, StatusCode::OK);
@@ -2860,7 +2875,7 @@ mod tests {
         assert_eq!(reprocess_status, StatusCode::OK);
         assert_eq!(reprocess_body["newly_matched"], 1);
         assert_eq!(reprocess_body["matched_count"], 2);
-        assert_eq!(reprocess_body["review_count"], 4);
+        assert_eq!(reprocess_body["review_count"], 5);
         assert_eq!(reprocess_body["status"], "needs_review");
 
         let missing_after_reprocess: i64 = sqlx::query_scalar(
@@ -2906,7 +2921,7 @@ mod tests {
         ).await.unwrap();
         assert_eq!(manual_status, StatusCode::OK);
         assert_eq!(manual_body["matched_count"], 3);
-        assert_eq!(manual_body["review_count"], 3);
+        assert_eq!(manual_body["review_count"], 4);
 
         let second_manual = h_settlement_manual_match(
             State(app.clone()),
@@ -2930,7 +2945,7 @@ mod tests {
 
         let (_, Json(updated_list)) = h_settlements(State(app.clone()), headers.clone()).await.unwrap();
         assert_eq!(updated_list[0]["matched_count"], 3);
-        assert_eq!(updated_list[0]["review_count"], 3);
+        assert_eq!(updated_list[0]["review_count"], 4);
 
         let mut cross_tenant_headers = HeaderMap::new();
         cross_tenant_headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {other_token}")).unwrap());
