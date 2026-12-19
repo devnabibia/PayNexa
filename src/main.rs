@@ -86,7 +86,7 @@ fn adapters() -> Vec<Box<dyn Adapter>> {
 // ---------- Domain ----------
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
-enum Recon { Pending, Matched, Partial, Overpaid, Unmatched }
+enum Recon { Pending, Matched, Partial, Overpaid, Unmatched, Exception }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 enum InvStatus { Open, PartiallyPaid, Paid, Overpaid }
@@ -407,6 +407,7 @@ async fn load(db: &PgPool) -> Result<Store, sqlx::Error> {
             "partial" => Recon::Partial,
             "overpaid" => Recon::Overpaid,
             "unmatched" => Recon::Unmatched,
+            "exception" => Recon::Exception,
             _ => Recon::Pending,
         };
         let attempts: Vec<Attempt> = serde_json::from_value(value["attempts"].clone())
@@ -1294,16 +1295,130 @@ async fn h_recon(State(a): State<App>, h: HeaderMap) -> Out {
         }
     }
     let perf: Value = perf.into_iter().map(|(k, (t, w, v))| (k, json!({ "attempts": t, "successes": w, "volume": v }))).collect::<serde_json::Map<_, _>>().into();
-    let needs_review: Vec<&Payment> = mine.iter().filter(|p| matches!(p.reconciliation, Recon::Partial | Recon::Overpaid | Recon::Unmatched)).collect();
+    let needs_review: Vec<&Payment> = mine.iter().filter(|p| matches!(p.reconciliation, Recon::Partial | Recon::Overpaid | Recon::Unmatched | Recon::Exception)).collect();
     ok(StatusCode::OK, json!({
-        "matched": count(Recon::Matched), "partial": count(Recon::Partial), "overpaid": count(Recon::Overpaid), "unmatched": count(Recon::Unmatched),
+        "matched": count(Recon::Matched), "partial": count(Recon::Partial), "overpaid": count(Recon::Overpaid), "unmatched": count(Recon::Unmatched), "exception": count(Recon::Exception),
         "needs_review": needs_review, "provider_performance": perf,
     }))
 }
 async fn h_recon_run(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    if let Some(db) = &a.db {
+        let secret = {
+            let s = a.lock();
+            s.orgs.get(&org).map(|record| record.secret.clone()).unwrap_or_default()
+        };
+        let mut tx = db.begin().await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start reconciliation transaction".into()))?;
+        let rows: Vec<(String, String, i64, String, String, i64, i64, String)> = sqlx::query_as(
+            "select p.id, p.reference, p.amount_minor, trim(p.currency),                    i.id, i.amount_minor, i.amount_paid_minor, trim(i.currency)             from payments p             join invoices i on i.organization_id = p.organization_id and i.reference = p.reference             where p.organization_id = $1 and p.status = 'succeeded'               and p.reconciliation_status = 'unmatched' and p.invoice_id is null               and p.reference is not null and i.status <> 'void'             order by i.id, p.created_at, p.id             for update of p, i"
+        ).bind(&org).fetch_all(&mut *tx).await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load payments for reconciliation".into()))?;
+
+        let mut invoice_totals: HashMap<String, (i64, i64, String)> = HashMap::new();
+        let mut payment_updates: Vec<(String, String, String, String)> = Vec::new();
+        for (payment_id, reference, payment_amount, payment_currency, invoice_id, invoice_amount, invoice_paid, invoice_currency) in &rows {
+            let total = invoice_totals.entry(invoice_id.clone())
+                .or_insert((*invoice_amount, *invoice_paid, invoice_currency.clone()));
+            let state = if payment_currency != invoice_currency {
+                "exception"
+            } else {
+                let due = total.0.saturating_sub(total.1);
+                total.1 = total.1.saturating_add(*payment_amount);
+                if *payment_amount == due { "matched" }
+                else if *payment_amount < due { "partial" }
+                else { "overpaid" }
+            };
+            payment_updates.push((payment_id.clone(), invoice_id.clone(), reference.clone(), state.to_string()));
+        }
+
+        for (invoice_id, (amount, paid, _currency)) in &invoice_totals {
+            // Currency mismatches are exceptions; do not alter the invoice balance.
+            let has_valid_payment = payment_updates.iter().any(|(_, candidate, _, state)| candidate == invoice_id && state != "exception");
+            if !has_valid_payment { continue; }
+            let status = if paid == amount { "paid" } else if paid < amount { "partially_paid" } else { "overpaid" };
+            sqlx::query("update invoices set amount_paid_minor = $3, status = $4, updated_at = now() where id = $1 and organization_id = $2")
+                .bind(invoice_id).bind(&org).bind(paid).bind(status).execute(&mut *tx).await
+                .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update reconciled invoice".into()))?;
+        }
+
+        let mut new_events: Vec<Event> = Vec::with_capacity(payment_updates.len());
+        for (payment_id, invoice_id, reference, state) in &payment_updates {
+            sqlx::query("update payments set invoice_id = $3, reconciliation_status = $4, updated_at = now() where id = $1 and organization_id = $2")
+                .bind(payment_id).bind(&org).bind(invoice_id).bind(state).execute(&mut *tx).await
+                .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update reconciled payment".into()))?;
+
+            let event_type = if state == "exception" { "payment.reconciliation_exception" } else { "payment.reconciled" };
+            let body = json!({
+                "type": event_type,
+                "created_at": now(),
+                "data": { "id": payment_id, "reconciliation": state, "invoice": reference }
+            }).to_string();
+            if !secret.is_empty() {
+                let event = Event {
+                    id: uid("evt"), org: org.clone(), r#type: event_type.into(),
+                    signature: sign(&secret, &body), body: body.clone(),
+                };
+                let payload: Value = serde_json::from_str(&body)
+                    .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode reconciliation event".into()))?;
+                sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, $3, $4, $5) on conflict (id) do nothing")
+                    .bind(&event.id).bind(&org).bind(event_type).bind(payload).bind(&event.signature)
+                    .execute(&mut *tx).await
+                    .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist reconciliation event".into()))?;
+                sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) select $1, organization_id, id, $2 from webhook_endpoints where organization_id = $3 and enabled = true and (cardinality(event_types) = 0 or $4 = any(event_types)) on conflict (endpoint_id, event_id) do nothing")
+                    .bind(uuid::Uuid::new_v4()).bind(&event.id).bind(&org).bind(event_type)
+                    .execute(&mut *tx).await
+                    .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not queue reconciliation event".into()))?;
+                new_events.push(event);
+            }
+
+            sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', $3, 'payment', $4, $5)")
+                .bind(uuid::Uuid::new_v4()).bind(&org)
+                .bind(if state == "exception" { "payment.reconciliation_exception" } else { "payment.reconciled" })
+                .bind(payment_id).bind(json!({ "invoice_id": invoice_id, "invoice_reference": reference, "reconciliation": state }))
+                .execute(&mut *tx).await
+                .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit payment reconciliation".into()))?;
+        }
+
+        tx.commit().await
+            .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit reconciliation".into()))?;
+
+        {
+            let mut s = a.lock();
+            for (payment_id, invoice_id, reference, state) in &payment_updates {
+                if let Some(payment) = s.payments.iter_mut().find(|item| item.org == org && item.id == *payment_id) {
+                    payment.invoice = Some(reference.clone());
+                    payment.reconciliation = match state.as_str() {
+                        "matched" => Recon::Matched,
+                        "partial" => Recon::Partial,
+                        "overpaid" => Recon::Overpaid,
+                        "exception" => Recon::Exception,
+                        _ => Recon::Unmatched,
+                    };
+                }
+                s.touch("payment", payment_id.clone());
+                if let Some((amount, paid, _)) = invoice_totals.get(invoice_id) {
+                    let valid_update = payment_updates.iter().any(|(_, candidate, _, status)| candidate == invoice_id && status != "exception");
+                    if valid_update {
+                        if let Some(invoice) = s.invoices.iter_mut().find(|item| item.org == org && item.id == *invoice_id) {
+                            invoice.paid = *paid;
+                            invoice.status = if paid == amount { InvStatus::Paid } else if paid < amount { InvStatus::PartiallyPaid } else { InvStatus::Overpaid };
+                        }
+                    }
+                }
+                s.touch("invoice", invoice_id.clone());
+            }
+            for event in new_events {
+                s.touch("event", event.id.clone());
+                s.events.push(event);
+            }
+        }
+        a.flush().await;
+        return ok(StatusCode::OK, json!({ "reconciled": payment_updates.len() }));
+    }
+
     let n = {
         let mut s = a.lock();
-        let org = auth(&s, &h)?;
         rerun(&mut s, &org)
     };
     a.flush().await;
