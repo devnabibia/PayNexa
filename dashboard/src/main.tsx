@@ -18,7 +18,7 @@ type SandboxPaymentPayload = { amount: number; currency: string; reference?: str
 const API = import.meta.env.VITE_API_URL || (import.meta.env.VITE_API_HOST ? `https://${import.meta.env.VITE_API_HOST}` : "http://localhost:8080");
 const money = (n: number) => new Intl.NumberFormat("en-KE", { style: "currency", currency: "KES", maximumFractionDigits: 0 }).format(n / 100);
 function parseSettlementCsv(content: string): Array<Record<string, string | number>> {
-  const source = content.replace(/^\\uFEFF/, "");
+  const source = content.replace(/^\uFEFF/, "");
   const rows: string[][] = [];
   let row: string[] = [], field = "", quoted = false;
   for (let i = 0; i < source.length; i++) {
@@ -55,7 +55,7 @@ function parseSettlementCsv(content: string): Array<Record<string, string | numb
     if (!provider_reference) throw new Error("CSV row " + (index + 2) + " has no provider_reference.");
     const parseMinor = (name: string) => {
       const value = read(values, name);
-      if (!/^\\d+$/.test(value)) throw new Error("CSV row " + (index + 2) + " has an invalid " + name + ".");
+      if (!/^\d+$/.test(value)) throw new Error("CSV row " + (index + 2) + " has an invalid " + name + ".");
       const amount = Number(value);
       if (!Number.isSafeInteger(amount)) throw new Error("CSV row " + (index + 2) + " has an unsafe " + name + ".");
       return amount;
