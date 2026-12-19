@@ -10,7 +10,7 @@ From the repository root:
 cargo run
 ```
 
-The API listens on `http://localhost:8080`. Set `DATABASE_URL` to a PostgreSQL connection string to enable the current JSON-record persistence layer. Without it, data is held in memory and is lost on restart.
+The API listens on `http://localhost:8080`. Set `DATABASE_URL` to a PostgreSQL connection string to enable typed financial persistence and compatibility storage for prototype-only state. API key management, scopes, and webhook delivery records require PostgreSQL. Without it, prototype data is held in memory and is lost on restart.
 
 ## 2. Create a sandbox organisation
 
