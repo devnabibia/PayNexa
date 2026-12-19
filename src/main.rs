@@ -1145,6 +1145,32 @@ async fn h_events(State(a): State<App>, h: HeaderMap) -> Out {
     ok(StatusCode::OK, s.events.iter().filter(|e| e.org == org).collect::<Vec<_>>())
 }
 
+async fn take_rate_limit_token(db: &PgPool, key_hash: &str, limit: i32) -> Result<bool, sqlx::Error> {
+    let request_count: i32 = sqlx::query_scalar(
+        "insert into api_rate_limits (key_hash, window_started_at, request_count) \
+         values ($1, date_trunc('minute', now()), 1) \
+         on conflict (key_hash) do update set \
+           window_started_at = case \
+             when api_rate_limits.window_started_at < date_trunc('minute', now()) \
+             then date_trunc('minute', now()) else api_rate_limits.window_started_at end, \
+           request_count = case \
+             when api_rate_limits.window_started_at < date_trunc('minute', now()) \
+             then 1 else api_rate_limits.request_count + 1 end, \
+           updated_at = now() \
+         returning request_count"
+    ).bind(key_hash).fetch_one(db).await?;
+    Ok(request_count <= limit)
+}
+
+fn rate_limit_response() -> Response {
+    let mut response = ApiErr(
+        StatusCode::TOO_MANY_REQUESTS,
+        "API key request limit exceeded; retry after the current minute window".into(),
+    ).into_response();
+    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    response
+}
+
 async fn db_api_key_guard(
     State(a): State<App>,
     req: Request<Body>,
@@ -1179,6 +1205,20 @@ async fn db_api_key_guard(
     };
     if !scope_allows(&scopes, required_scope(req.method(), path)) {
         return ApiErr(StatusCode::FORBIDDEN, "API key does not have permission for this operation".into()).into_response();
+    }
+
+    let configured_limit = std::env::var("PAYNEXA_RATE_LIMIT_PER_MINUTE")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(120)
+        .clamp(1, 10_000);
+    match take_rate_limit_token(db, &key_hash, configured_limit).await {
+        Ok(true) => {}
+        Ok(false) => return rate_limit_response(),
+        Err(error) => {
+            eprintln!("API rate limit check failed: {error}");
+            return ApiErr(StatusCode::SERVICE_UNAVAILABLE, "request protection store unavailable".into()).into_response();
+        }
     }
 
     // Keep last-used metadata useful without writing on every API request.
