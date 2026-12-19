@@ -563,6 +563,24 @@ async fn h_webhook_delete(State(a): State<App>, h: HeaderMap, Path(id): Path<Str
     ok(StatusCode::OK, json!({ "id": id.to_string(), "deleted": true }))
 }
 
+async fn h_webhook_deliveries(
+    State(a): State<App>, h: HeaderMap, Path(id): Path<String>,
+) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook delivery history requires PostgreSQL".into()))?;
+    let id = uuid::Uuid::parse_str(&id).map_err(|_| ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into()))?;
+    let endpoint_exists: bool = sqlx::query_scalar(
+        "select exists(select 1 from webhook_endpoints where id = $1 and organization_id = $2)"
+    ).bind(id).bind(&org).fetch_one(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not verify webhook endpoint".into()))?;
+    if !endpoint_exists { return Err(ApiErr(StatusCode::NOT_FOUND, "webhook endpoint not found".into())); }
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object('id', d.id, 'event_id', d.event_id, 'status', d.status, 'attempts', d.attempts, 'next_attempt_at', d.next_attempt_at, 'delivered_at', d.delivered_at, 'last_http_status', d.last_http_status, 'last_error', d.last_error, 'created_at', d.created_at) from webhook_deliveries d where d.endpoint_id = $1 and d.organization_id = $2 order by d.created_at desc limit 100"
+    ).bind(id).bind(org).fetch_all(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load webhook delivery history".into()))?;
+    ok(StatusCode::OK, rows)
+}
+
 async fn h_webhook_list(State(a): State<App>, h: HeaderMap) -> Out {
     let org = { let s = a.lock(); auth(&s, &h)? };
     let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "webhook endpoints require PostgreSQL".into()))?;
@@ -911,6 +929,7 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/events", get(h_events))
         .route("/v1/webhooks", get(h_webhook_list).post(h_webhook_create))
+        .route("/v1/webhooks/:id/deliveries", get(h_webhook_deliveries))
         .route("/v1/webhooks/:id", patch(h_webhook_update).delete(h_webhook_delete))
         .layer(CorsLayer::new()
             .allow_origin(allowed_origins)
