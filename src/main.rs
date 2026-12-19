@@ -370,18 +370,17 @@ async fn load(db: &PgPool) -> Result<Store, sqlx::Error> {
         let existing: Option<Option<Vec<u8>>> = sqlx::query_scalar(
             "select event_secret_ciphertext from organizations where id = $1"
         ).bind(&id).fetch_optional(db).await?;
-        if let Some(mut ciphertext) = existing {
-            if ciphertext.is_none() {
-                if let Ok(encrypted) = encrypt_webhook_secret(&secret) {
-                    sqlx::query("update organizations set event_secret_ciphertext = $2 where id = $1 and event_secret_ciphertext is null")
-                        .bind(&id).bind(encrypted).execute(db).await?;
-                    ciphertext = Some(Vec::new());
-                }
+        if let Some(existing_ciphertext) = existing {
+            if existing_ciphertext.is_none() {
+                // Fail startup rather than silently continue with a plaintext
+                // organisation secret when an existing tenant needs migration.
+                let encrypted = encrypt_webhook_secret(&secret)
+                    .map_err(|error| sqlx::Error::Decode(Box::new(std::io::Error::other(error.1))))?;
+                sqlx::query("update organizations set event_secret_ciphertext = $2 where id = $1 and event_secret_ciphertext is null")
+                    .bind(&id).bind(encrypted).execute(db).await?;
             }
-            if ciphertext.is_some() {
-                sqlx::query("update records set doc = doc - 'secret' where kind = 'org' and id = $1")
-                    .bind(&id).execute(db).await?;
-            }
+            sqlx::query("update records set doc = doc - 'secret' where kind = 'org' and id = $1")
+                .bind(&id).execute(db).await?;
         }
     }
 
@@ -393,7 +392,7 @@ async fn load(db: &PgPool) -> Result<Store, sqlx::Error> {
     for (id, name, ciphertext) in orgs {
         let secret = match ciphertext {
             Some(bytes) => decrypt_webhook_secret(&bytes)
-                .map_err(|error| sqlx::Error::Decode(Box::new(std::io::Error::new(std::io::ErrorKind::Other, error.1))))?,
+                .map_err(|error| sqlx::Error::Decode(Box::new(std::io::Error::other(error.1))))?,
             None => s.orgs.get(&id).map(|record| record.secret.clone()).unwrap_or_default(),
         };
         s.orgs.entry(id).and_modify(|record| {
