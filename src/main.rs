@@ -558,6 +558,9 @@ fn required_scope(method: &Method, path: &str) -> Option<&'static str> {
     if path.starts_with("/v1/providers/") && method == Method::POST {
         return Some("providers:write");
     }
+    if path == "/v1/idempotency/unknown" && method == Method::GET {
+        return Some("reconciliation:read");
+    }
     if path == "/v1/reconciliation/run" && method == Method::POST {
         return Some("reconciliation:write");
     }
@@ -1156,6 +1159,24 @@ async fn h_pay_get(State(a): State<App>, h: HeaderMap, Path(id): Path<String>) -
     ok(StatusCode::OK, p)
 }
 
+async fn h_unknown_idempotency(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = { let store = a.lock(); auth(&store, &h)? };
+    let Some(db) = &a.db else {
+        return ok(StatusCode::OK, json!([]));
+    };
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "select jsonb_build_object( \
+            'idempotency_key', idempotency_key, \
+            'request_hash_prefix', left(request_hash, 12), \
+            'created_at', created_at \
+         ) from idempotency_keys \
+         where organization_id = $1 and state = 'unknown' \
+         order by created_at desc limit 100"
+    ).bind(&org).fetch_all(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load unknown payment outcomes".into()))?;
+    ok(StatusCode::OK, rows)
+}
+
 async fn h_recon(State(a): State<App>, h: HeaderMap) -> Out {
     let s = a.lock();
     let org = auth(&s, &h)?;
@@ -1302,6 +1323,7 @@ fn router(app: App) -> Router {
         .route("/v1/payments", post(h_pay).get(h_pay_list))
         .route("/v1/payments/:id", get(h_pay_get))
         .route("/v1/reconciliation", get(h_recon))
+        .route("/v1/idempotency/unknown", get(h_unknown_idempotency))
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/events", get(h_events))
         .route("/v1/webhooks", get(h_webhook_list).post(h_webhook_create))
@@ -1361,6 +1383,7 @@ mod tests {
         assert_eq!(required_scope(&Method::POST, "/v1/payments"), Some("payments:write"));
         assert_eq!(required_scope(&Method::POST, "/v1/api-keys/abc/rotate"), Some("api_keys:write"));
         assert_eq!(required_scope(&Method::GET, "/v1/webhooks/abc/deliveries"), Some("webhooks:read"));
+        assert_eq!(required_scope(&Method::GET, "/v1/idempotency/unknown"), Some("reconciliation:read"));
         assert_eq!(required_scope(&Method::DELETE, "/v1/webhooks/abc"), Some("webhooks:write"));
 
         let read_only = vec!["payments:read".to_string()];
