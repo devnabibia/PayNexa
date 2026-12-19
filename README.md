@@ -15,6 +15,9 @@ PayNexa is an API-first payment orchestration and reconciliation platform. It is
 - Exact-origin CORS allowlisting through `CORS_ALLOWED_ORIGINS` (disabled by default)
 - Basic invoice reconciliation
 - HMAC-SHA256 event signatures
+- Authenticated tenant-scoped webhook endpoint registration and listing
+- AES-256-GCM encryption for endpoint signing secrets (requires `WEBHOOK_ENCRYPTION_KEY`)
+- Initial HTTPS destination checks rejecting local/private literal addresses
 - Optional PostgreSQL persistence
 
 ## Run locally
@@ -48,12 +51,13 @@ All endpoints except `/health` and `POST /v1/organizations` require `Authorizati
 | GET | `/v1/reconciliation` | View reconciliation summary |
 | POST | `/v1/reconciliation/run` | Retry eligible unmatched reconciliation |
 | GET | `/v1/events` | List signed events |
+| POST / GET | `/v1/webhooks` | Register and list tenant-scoped webhook endpoints |
 
 ## Roadmap
 
 1. Replace generic JSON-record persistence with typed relational tables and database-enforced tenant isolation.
 2. Make payment creation and idempotency atomic under concurrent requests.
-3. Complete durable webhook delivery, retries, signing verification examples, and delivery logs. The database now has tenant-scoped endpoint and delivery-outbox tables; the HTTP delivery worker is not implemented yet.
+3. Complete durable webhook delivery, DNS-pinned SSRF protection, retries, signing verification examples, and delivery logs. Endpoint registration and encrypted secret storage are implemented; event fan-out and the HTTP delivery worker are not implemented yet.
 4. Add provider adapter interfaces with explicit sandbox/live modes and secure credential storage.
 5. Add settlement imports, reconciliation rules, exception workflows, and audit trails.
 6. Add a developer dashboard, organization management, API-key rotation, and usage analytics.
@@ -80,7 +84,7 @@ Migration `0002_typed_financial_schema.sql` introduces the next-stage relational
 
 All monetary values are stored as integer minor units (for example, cents) rather than floating-point numbers. Tenant-owned records carry an organization identifier, and key business references are unique within an organization. Provider credentials are represented as ciphertext bytes; the application must encrypt them with a managed key before live provider credentials are stored.
 
-**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service now rebuilds its in-memory read model from the typed organisation, key, invoice, payment, attempt, and idempotency tables, while still loading compatibility-only state from the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Webhook delivery is still not implemented. Migration `0005_webhook_outbox.sql` adds tenant-scoped HTTPS endpoint records and deduplicated per-endpoint delivery jobs, but application APIs, DNS/IP-based SSRF validation, encrypted-secret management, and the retrying HTTP worker remain outstanding. PostgreSQL integration tests verify balanced journals and reject updates/deletions of committed ledger headers and entries; full restart, failure-injection, and concurrent-payment tests remain required.
+**Migration status:** typed persistence is active for organisation/API-key creation, invoice creation, payment records, provider attempts, invoice balance updates, tenant-scoped idempotency responses, and balanced ledger postings. On startup, the service now rebuilds its in-memory read model from the typed organisation, key, invoice, payment, attempt, and idempotency tables, while still loading compatibility-only state from the legacy JSONB `records` table. The payment transaction groups invoice reconciliation, payment attempts, ledger entries, and idempotency response completion in PostgreSQL. The in-memory orchestration and compatibility writes are not yet part of that same transaction, so this is not yet a fully atomic production payment engine. Webhook delivery is still not implemented. Migration `0005_webhook_outbox.sql` adds tenant-scoped HTTPS endpoint records and deduplicated per-endpoint delivery jobs, but endpoint registration/list APIs and AES-256-GCM secret encryption are implemented. URL checks reject non-HTTPS destinations, credential-bearing URLs, local hostnames, and private literal IP addresses; DNS resolution/pinning, redirect-safe delivery, event fan-out, endpoint verification, and the retrying HTTP worker remain outstanding. PostgreSQL integration tests verify balanced journals and reject updates/deletions of committed ledger headers and entries; full restart, failure-injection, and concurrent-payment tests remain required.
 
 ## Security and production-readiness gates
 
