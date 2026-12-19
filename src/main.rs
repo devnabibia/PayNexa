@@ -600,6 +600,9 @@ fn required_scope(method: &Method, path: &str) -> Option<&'static str> {
     if path == "/v1/reconciliation/run" && method == Method::POST {
         return Some("reconciliation:write");
     }
+    if path.starts_with("/v1/reconciliation/") && method == Method::POST {
+        return Some("reconciliation:write");
+    }
     if path == "/v1/reconciliation" && method == Method::GET {
         return Some("reconciliation:read");
     }
@@ -1428,6 +1431,144 @@ async fn h_recon_run(State(a): State<App>, h: HeaderMap) -> Out {
     a.flush().await;
     ok(StatusCode::OK, json!({ "reconciled": n }))
 }
+#[derive(Deserialize)]
+struct ManualMatchRequest { invoice_reference: String }
+
+async fn h_recon_match(
+    State(a): State<App>,
+    h: HeaderMap,
+    Path(payment_id): Path<String>,
+    Json(body): Json<ManualMatchRequest>,
+) -> Out {
+    let org = { let s = a.lock(); auth(&s, &h)? };
+    let invoice_reference = body.invoice_reference.trim();
+    if invoice_reference.is_empty() || invoice_reference.len() > 120 {
+        return Err(bad("a valid invoice reference of 1-120 characters is required"));
+    }
+    let db = a.db.as_ref().ok_or(ApiErr(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "manual reconciliation requires PostgreSQL".into(),
+    ))?;
+
+    let mut tx = db.begin().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not start manual reconciliation".into()))?;
+    let payment: Option<(String, i64, String, String)> = sqlx::query_as(
+        "select status, amount_minor, trim(currency), reconciliation_status         from payments where id = $1 and organization_id = $2 for update"
+    ).bind(&payment_id).bind(&org).fetch_optional(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load payment".into()))?;
+    let (payment_status, amount, currency, current_reconciliation) = payment
+        .ok_or(ApiErr(StatusCode::NOT_FOUND, "payment not found".into()))?;
+    if payment_status != "succeeded" {
+        return Err(ApiErr(StatusCode::CONFLICT, "only successful payments can be manually reconciled".into()));
+    }
+    if current_reconciliation != "unmatched" && current_reconciliation != "exception" {
+        return Err(ApiErr(StatusCode::CONFLICT, "payment is already reconciled or is not eligible for manual matching".into()));
+    }
+
+    let invoice: Option<(String, i64, i64, String, String)> = sqlx::query_as(
+        "select id, amount_minor, amount_paid_minor, trim(currency), status         from invoices where organization_id = $1 and reference = $2 for update"
+    ).bind(&org).bind(invoice_reference).fetch_optional(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not load target invoice".into()))?;
+    let (invoice_id, invoice_amount, invoice_paid, invoice_currency, invoice_status) = invoice
+        .ok_or(ApiErr(StatusCode::NOT_FOUND, "target invoice was not found for this organisation".into()))?;
+    if invoice_status == "void" {
+        return Err(ApiErr(StatusCode::CONFLICT, "a void invoice cannot receive a payment".into()));
+    }
+    if currency != invoice_currency {
+        return Err(ApiErr(StatusCode::CONFLICT, "payment and invoice currencies do not match".into()));
+    }
+
+    let secret = {
+        let s = a.lock();
+        s.orgs.get(&org).map(|record| record.secret.clone()).unwrap_or_default()
+    };
+    if secret.is_empty() {
+        return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "organisation event-signing secret is unavailable; manual reconciliation was not applied".into()));
+    }
+
+    let due = invoice_amount.saturating_sub(invoice_paid);
+    let total_paid = invoice_paid.saturating_add(amount);
+    let reconciliation = if amount == due { "matched" } else if amount < due { "partial" } else { "overpaid" };
+    let next_invoice_status = if total_paid == invoice_amount { "paid" }
+        else if total_paid < invoice_amount { "partially_paid" }
+        else { "overpaid" };
+
+    sqlx::query("update invoices set amount_paid_minor = $3, status = $4, updated_at = now() where id = $1 and organization_id = $2")
+        .bind(&invoice_id).bind(&org).bind(total_paid).bind(next_invoice_status)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not update target invoice".into()))?;
+    sqlx::query("update payments set invoice_id = $3, reconciliation_status = $4, updated_at = now() where id = $1 and organization_id = $2")
+        .bind(&payment_id).bind(&org).bind(&invoice_id).bind(reconciliation)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not reconcile payment".into()))?;
+
+    let event_type = "payment.reconciled";
+    let event_body = json!({
+        "type": event_type,
+        "created_at": now(),
+        "data": {
+            "id": payment_id,
+            "reconciliation": reconciliation,
+            "invoice": invoice_reference,
+            "method": "manual"
+        }
+    }).to_string();
+    let event = Event {
+        id: uid("evt"), org: org.clone(), r#type: event_type.into(),
+        signature: sign(&secret, &event_body), body: event_body.clone(),
+    };
+    let payload: Value = serde_json::from_str(&event_body)
+        .map_err(|_| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "could not encode reconciliation event".into()))?;
+    sqlx::query("insert into webhook_events (id, organization_id, event_type, payload, signature) values ($1, $2, $3, $4, $5)")
+        .bind(&event.id).bind(&org).bind(event_type).bind(payload).bind(&event.signature)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not persist reconciliation event".into()))?;
+    sqlx::query("insert into webhook_deliveries (id, organization_id, endpoint_id, event_id) select $1, organization_id, id, $2 from webhook_endpoints where organization_id = $3 and enabled = true and (cardinality(event_types) = 0 or $4 = any(event_types)) on conflict (endpoint_id, event_id) do nothing")
+        .bind(uuid::Uuid::new_v4()).bind(&event.id).bind(&org).bind(event_type)
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not queue reconciliation event".into()))?;
+    sqlx::query("insert into audit_logs (id, organization_id, actor_type, action, resource_type, resource_id, metadata) values ($1, $2, 'api_key', 'payment.manually_reconciled', 'payment', $3, $4)")
+        .bind(uuid::Uuid::new_v4()).bind(&org).bind(&payment_id)
+        .bind(json!({ "invoice_id": invoice_id, "invoice_reference": invoice_reference, "reconciliation": reconciliation }))
+        .execute(&mut *tx).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not audit manual reconciliation".into()))?;
+    tx.commit().await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not commit manual reconciliation".into()))?;
+
+    {
+        let mut s = a.lock();
+        if let Some(payment) = s.payments.iter_mut().find(|item| item.org == org && item.id == payment_id) {
+            payment.invoice = Some(invoice_reference.to_string());
+            payment.reconciliation = match reconciliation {
+                "matched" => Recon::Matched,
+                "partial" => Recon::Partial,
+                "overpaid" => Recon::Overpaid,
+                _ => Recon::Exception,
+            };
+        }
+        if let Some(invoice) = s.invoices.iter_mut().find(|item| item.org == org && item.id == invoice_id) {
+            invoice.paid = total_paid;
+            invoice.status = match next_invoice_status {
+                "paid" => InvStatus::Paid,
+                "partially_paid" => InvStatus::PartiallyPaid,
+                _ => InvStatus::Overpaid,
+            };
+        }
+        s.touch("payment", payment_id.clone());
+        s.touch("invoice", invoice_id.clone());
+        s.touch("event", event.id.clone());
+        s.events.push(event);
+    }
+    a.flush().await;
+    ok(StatusCode::OK, json!({
+        "payment_id": payment_id,
+        "invoice_reference": invoice_reference,
+        "reconciliation": reconciliation,
+        "invoice_paid_minor": total_paid,
+        "invoice_status": next_invoice_status
+    }))
+}
+
 async fn h_events(State(a): State<App>, h: HeaderMap) -> Out {
     let s = a.lock();
     let org = auth(&s, &h)?;
@@ -1560,6 +1701,7 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation", get(h_recon))
         .route("/v1/idempotency/unknown", get(h_unknown_idempotency))
         .route("/v1/reconciliation/run", post(h_recon_run))
+        .route("/v1/reconciliation/:id/match", post(h_recon_match))
         .route("/v1/events", get(h_events))
         .route("/v1/audit-logs", get(h_audit_logs))
         .route("/v1/webhooks", get(h_webhook_list).post(h_webhook_create))
@@ -1620,6 +1762,7 @@ mod tests {
         assert_eq!(required_scope(&Method::POST, "/v1/api-keys/abc/rotate"), Some("api_keys:write"));
         assert_eq!(required_scope(&Method::GET, "/v1/webhooks/abc/deliveries"), Some("webhooks:read"));
         assert_eq!(required_scope(&Method::GET, "/v1/audit-logs"), Some("audit_logs:read"));
+        assert_eq!(required_scope(&Method::POST, "/v1/reconciliation/pay_123/match"), Some("reconciliation:write"));
         assert_eq!(required_scope(&Method::POST, "/v1/audit-logs"), None);
         assert_eq!(required_scope(&Method::GET, "/v1/idempotency/unknown"), Some("reconciliation:read"));
         assert_eq!(required_scope(&Method::DELETE, "/v1/webhooks/abc"), Some("webhooks:write"));
