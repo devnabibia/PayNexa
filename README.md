@@ -1,22 +1,61 @@
-# Nabibia Connect (core)
+# PayNexa by Nabibia Systems
 
-Multi-tenant payment orchestration and reconciliation API in Rust (axum + tokio).
+PayNexa is a Rust-based payment orchestration and reconciliation platform for businesses and software platforms. It provides a unified API for payment initiation, provider routing, transaction tracking, invoice matching and event records.
 
-    cargo run            # PORT defaults to 8080; in-memory unless DATABASE_URL is set
-    DATABASE_URL=postgres://... cargo run   # migrations run on startup, state reloads after restart
-    cargo test
+> **Development status:** this repository is an early-stage sandbox foundation. The M-Pesa, Airtel Money and card adapters are simulated. It is not approved or ready to process real funds.
 
-## Endpoints (Bearer API key, except organizations and health)
-- POST /v1/organizations  -> org_id, api_key, webhook_secret
-- GET  /v1/providers; POST /v1/providers/:id/health {"up":false}
-- POST/GET /v1/invoices
-- POST/GET /v1/payments (Idempotency-Key header), GET /v1/payments/:id
-- GET /v1/reconciliation, POST /v1/reconciliation/run
-- GET /v1/events (HMAC-SHA256 signed payloads)
+## Technology
 
-## Sandbox adapters
-M-Pesa declines phones ending 99, Airtel ending 77, cards decline above 1,000,000.
+- Rust 2021, Axum and Tokio
+- PostgreSQL with SQLx migrations
+- HMAC-SHA256 event signatures
+- Docker and Render deployment blueprint
+- GitHub Actions: formatting, Clippy and tests
 
-## Not yet built
-Typed relational tables (state is stored as one JSONB record per object), real provider adapters, webhook delivery with retries,
-Redpanda/Redis, fraud rules. Deploy with the Dockerfile and render.yaml.
+## Run locally
+
+```bash
+cargo run
+```
+
+The API listens on port 8080 by default. Without `DATABASE_URL`, it uses in-memory state and data is lost on restart.
+
+With PostgreSQL:
+
+```powershell
+$env:DATABASE_URL="postgres://user:password@localhost:5432/paynexa"
+cargo run
+```
+
+Run checks:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+```
+
+## API overview
+
+- `GET /health`
+- `POST /v1/organizations`
+- `GET /v1/providers`
+- `POST /v1/providers/{id}/health`
+- `POST/GET /v1/invoices`
+- `POST/GET /v1/payments`
+- `GET /v1/payments/{id}`
+- `GET /v1/reconciliation`
+- `POST /v1/reconciliation/run`
+- `GET /v1/events`
+
+All `/v1` endpoints except organization creation require a bearer API key. See [API documentation](docs/API.md) for request examples, sandbox behaviour and security limitations.
+
+## Architecture and roadmap
+
+See [Architecture](docs/ARCHITECTURE.md) for the target modules, non-negotiable financial invariants and delivery order.
+
+## Important security notice
+
+Organization creation is currently unauthenticated. Do not expose it publicly until onboarding controls and abuse protection are implemented. The current persistence layer is a JSONB object store rather than a full relational ledger; event records are not yet delivered as webhooks; provider adapters are simulations. Do not use real customer funds or cardholder data with this version.
+
+**Developed by Nabibia Systems.**
