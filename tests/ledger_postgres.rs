@@ -1,11 +1,34 @@
-use sqlx::PgPool;
+use sqlx::{postgres::PgPoolOptions, Connection, PgConnection};
 
 #[tokio::test]
 async fn migrations_create_a_balanced_double_entry_ledger() {
     let database_url = std::env::var("DATABASE_URL")
         .expect("DATABASE_URL must point to the CI PostgreSQL service");
-    let pool = PgPool::connect(&database_url).await.expect("connect to PostgreSQL");
-    sqlx::migrate!().run(&pool).await.expect("apply migrations");
+    // The CI/local database is isolated too: create PayNexa's schema first,
+    // then pin every pooled connection to it before running migrations.
+    let mut setup = PgConnection::connect(&database_url).await.expect("connect for schema setup");
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS paynexa")
+        .execute(&mut setup)
+        .await
+        .expect("create isolated PayNexa schema");
+    setup.close().await.expect("close schema setup connection");
+
+    let pool = PgPoolOptions::new()
+        .after_connect(|conn, _meta| Box::pin(async move {
+            sqlx::query("SET search_path TO paynexa, extensions")
+                .execute(conn)
+                .await?;
+            Ok(())
+        }))
+        .connect(&database_url)
+        .await
+        .expect("connect to PostgreSQL in PayNexa schema");
+    let schema: String = sqlx::query_scalar("select current_schema()")
+        .fetch_one(&pool)
+        .await
+        .expect("check isolated schema");
+    assert_eq!(schema, "paynexa");
+    sqlx::migrate!().run(&pool).await.expect("apply PayNexa migrations");
 
     let org = format!("ledger-test-{}", uuid::Uuid::new_v4());
     let clearing: uuid::Uuid = sqlx::query_scalar(
