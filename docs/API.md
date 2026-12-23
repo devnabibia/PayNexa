@@ -39,7 +39,7 @@ Creates an invoice. `reference` must be unique within the tenant.
 Lists invoices belonging to the authenticated tenant.
 
 ### `POST /v1/payments`
-Headers: `Authorization`, optional `Idempotency-Key`.
+Headers: `Authorization`, optional `Idempotency-Key`. Keys are scoped to the tenant and bound to a SHA-256 fingerprint of the full payment request. Replaying the same key with the same payload returns the original payment; reusing it with a different payload returns `409 Conflict`. Keep keys unique per logical payment attempt.
 
 Request:
 
@@ -53,7 +53,7 @@ Request:
 }
 ```
 
-Creates a sandbox payment, records provider attempts, and reconciles successful payments against a matching invoice reference. The default currency is KES. Provider routing and all payment outcomes are simulated in this version.
+Creates a sandbox payment, records provider attempts, and reconciles successful payments against a matching invoice reference. The default currency is KES. Provider routing and all payment outcomes are simulated in this version. A legacy idempotency record created before request fingerprints were stored cannot be safely replayed and will return `409 Conflict`; submit a new key after verifying the original payment.
 
 ### `GET /v1/payments` and `GET /v1/payments/{id}`
 List tenant payments or retrieve one payment owned by the authenticated tenant.
