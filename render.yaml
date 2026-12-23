@@ -5,8 +5,8 @@ services:
     region: singapore
     healthCheckPath: /health
     envVars:
-      # Supply a dedicated PostgreSQL connection string before deploying.
-      # This blueprint deliberately does not create a database or incur DB costs.
+      # Supply the Inventra Supabase PostgreSQL connection string before deploying.
+      # PayNexa sets search_path to its isolated paynexa schema; no DB is provisioned here.
       - key: DATABASE_URL
         sync: false
       - key: PROVISIONING_TOKEN

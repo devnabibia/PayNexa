@@ -20,7 +20,7 @@ cargo run
 
 The API listens on port 8080 by default. Without `DATABASE_URL`, local development uses in-memory state and data is lost on restart. On Render, startup fails closed when `DATABASE_URL` is missing, preventing accidental deployment with volatile payment state.
 
-With PostgreSQL:
+With PostgreSQL (the application sets `search_path` to the isolated `paynexa` schema on every pooled connection):
 
 ```powershell
 $env:DATABASE_URL="postgres://user:password@localhost:5432/paynexa"
@@ -53,7 +53,7 @@ Organization creation requires the operator-only `X-Provisioning-Token` header a
 
 ## Render deployment
 
-The Render blueprint creates only the API service in Singapore. It deliberately does not provision a database. Before the first deploy, attach a dedicated PostgreSQL database and set `DATABASE_URL` plus a strong `PROVISIONING_TOKEN` in the service environment. Do not point PayNexa at another product's database. Render startup fails if its database connection string is missing.
+The Render blueprint creates only the API service in Singapore. It deliberately does not provision a database. Before the first deploy, use the Inventra Supabase project's PostgreSQL connection string for `DATABASE_URL` and set a strong `PROVISIONING_TOKEN` in the service environment. The application explicitly sets `search_path` to `paynexa, extensions` for every database connection; all PayNexa migrations and tables are created inside `paynexa`, not `public` or `erp`. Do not point PayNexa at another product's database. Render startup fails if its database connection string is missing.
 
 ## Architecture and roadmap
 
