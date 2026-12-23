@@ -4,7 +4,7 @@ This runbook applies to the current sandbox development release. It is not a liv
 
 ## Deployment prerequisites
 
-- Use a dedicated PostgreSQL database for PayNexa. Never point it at another Nabibia Systems product's database.
+- PayNexa uses the existing Inventra Supabase Postgres project through a dedicated `paynexa` schema. The app sets `search_path` to `paynexa, extensions` on every SQLx pooled connection. Never point PayNexa at `public` or Inventra's `erp` schema.
 - Configure `DATABASE_URL` and a high-entropy `PROVISIONING_TOKEN` as Render secret environment variables.
 - Keep the Render service in Singapore to match the repository blueprint.
 - Do not deploy until the database is reachable and migrations have been reviewed.
@@ -23,7 +23,7 @@ This runbook applies to the current sandbox development release. It is not a liv
 
 1. Confirm the intended Git commit is on `master`.
 2. Confirm GitHub Actions passes formatting, strict Clippy, unit tests, and PostgreSQL integration tests.
-3. Confirm the Render service has the dedicated PayNexa `DATABASE_URL` and `PROVISIONING_TOKEN`.
+3. Confirm the Render service has the Inventra Supabase `DATABASE_URL` and `PROVISIONING_TOKEN`. Verify the database contains the isolated `paynexa` schema; do not change Inventra's `erp` schema.
 4. Deploy and verify `GET /health`.
 5. Check Render logs for successful database connection and migration startup; redact secrets from any shared logs.
 6. Create a non-production test organization and execute only deterministic sandbox test payments.
@@ -53,7 +53,7 @@ The current service reports database persistence failures as 503 and keeps dirty
 ## Restore and recovery
 
 - Configure database backups and periodically test a restore into a separate non-production database.
-- Confirm the restore includes both `records` and ledger tables.
+- Confirm the restore includes `paynexa.records` and the `paynexa.ledger_*` tables. Do not restore PayNexa objects over Inventra's `erp` schema.
 - Verify ledger journals remain balanced after restore.
 - The current application has no automated disaster-recovery or replay procedure for provider callbacks because live callbacks are not implemented.
 
