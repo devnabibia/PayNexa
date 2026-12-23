@@ -132,7 +132,7 @@ struct Store {
     invoices: Vec<Invoice>,
     events: Vec<Event>,
     health: HashMap<String, bool>,
-    idem: HashMap<String, String>,
+    idem: HashMap<String, (String, String)>,
     dirty: Vec<(&'static str, String)>,
 }
 impl Store {
@@ -194,7 +194,7 @@ fn route(ad: &[Box<dyn Adapter>], up: &HashMap<String, bool>, prefer: &[String],
     (None, attempts)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Routing {
     #[serde(default)]
     prefer: Vec<String>,
@@ -205,7 +205,7 @@ fn yes() -> bool { true }
 impl Default for Routing {
     fn default() -> Self { Routing { prefer: vec![], failover: true } }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct PayReq {
     amount: i64,
     #[serde(default = "kes")]
@@ -220,8 +220,14 @@ fn kes() -> String { "KES".into() }
 fn pay(s: &mut Store, org: &str, r: PayReq, idem: Option<String>) -> Result<Payment, ApiErr> {
     if r.amount <= 0 { return Err(bad("amount must be positive")); }
     if r.currency != "KES" { return Err(bad("only KES is supported in v1")); }
+    // Bind an idempotency key to the exact request payload. Reusing a key
+    // with different payment details must never silently replay another charge.
+    let request_hash = hash(&serde_json::to_string(&r).map_err(|_| bad("invalid payment request"))?);
     let ik = idem.map(|k| format!("{org}:{k}"));
-    if let Some(id) = ik.as_ref().and_then(|k| s.idem.get(k)) {
+    if let Some((id, previous_hash)) = ik.as_ref().and_then(|k| s.idem.get(k)) {
+        if previous_hash != &request_hash {
+            return Err(ApiErr(StatusCode::CONFLICT, "idempotency key was already used with a different request".into()));
+        }
         if let Some(p) = s.payments.iter().find(|p| &p.id == id) { return Ok(p.clone()); }
     }
     let ad = adapters();
@@ -235,7 +241,7 @@ fn pay(s: &mut Store, org: &str, r: PayReq, idem: Option<String>) -> Result<Paym
     s.payments.push(p.clone());
     let idx = s.payments.len() - 1;
     s.touch("payment", p.id.clone());
-    if let Some(k) = ik { s.idem.insert(k.clone(), p.id.clone()); s.touch("idem", k); }
+    if let Some(k) = ik { s.idem.insert(k.clone(), (p.id.clone(), request_hash)); s.touch("idem", k); }
     emit(s, org, &format!("payment.{status}"), json!({ "id": p.id, "provider": p.provider, "amount": p.amount }));
     if status == "succeeded" { reconcile(s, idx); }
     Ok(s.payments[idx].clone())
@@ -270,7 +276,7 @@ fn rerun(s: &mut Store, org: &str) -> usize {
         .filter(|&i| {
             let p = &s.payments[i];
             p.org == org && p.status == "succeeded" && p.reconciliation == Recon::Unmatched
-                && p.reference.as_ref().map_or(false, |r| s.invoices.iter().any(|v| v.org == org && &v.reference == r))
+                && p.reference.as_ref().is_some_and(|r| s.invoices.iter().any(|v| v.org == org && &v.reference == r))
         })
         .collect();
     for &i in &todo { reconcile(s, i); }
@@ -288,7 +294,7 @@ fn row(s: &Store, kind: &str, id: &str) -> Option<(String, Value)> {
         "invoice" => s.invoices.iter().find(|i| i.id == id).map(|i| (i.org.clone(), serde_json::to_value(i).unwrap())),
         "event" => s.events.iter().find(|e| e.id == id).map(|e| (e.org.clone(), serde_json::to_value(e).unwrap())),
         "health" => s.health.get(id).map(|u| (org_of(id), json!({ "up": u }))),
-        "idem" => s.idem.get(id).map(|p| (org_of(id), json!({ "payment": p }))),
+        "idem" => s.idem.get(id).map(|(p, request_hash)| (org_of(id), json!({ "payment": p, "request_hash": request_hash }))),
         _ => None,
     }
 }
@@ -297,25 +303,52 @@ impl App {
     fn lock(&self) -> MutexGuard<'_, Store> { self.store.lock().unwrap() }
 
     /// Write every object changed since the last flush in one transaction.
-    async fn flush(&self) {
+    async fn flush(&self) -> Result<(), ApiErr> {
         let mut dirty = std::mem::take(&mut self.lock().dirty);
         dirty.sort();
         dirty.dedup();
-        let Some(db) = &self.db else { return };
+        let Some(db) = &self.db else { return Ok(()) };
         let rows: Vec<(String, String, String, Value)> = {
             let s = self.lock();
             dirty.iter().filter_map(|(k, id)| row(&s, k, id).map(|(o, d)| (k.to_string(), id.clone(), o, d))).collect()
         };
-        if rows.is_empty() { return; }
+        if rows.is_empty() { return Ok(()); }
         let res: Result<(), sqlx::Error> = async {
             let mut tx = db.begin().await?;
             for (k, id, o, d) in rows {
                 sqlx::query("insert into records (kind, id, org, doc) values ($1, $2, $3, $4) on conflict (kind, id) do update set doc = excluded.doc")
-                    .bind(k).bind(id).bind(o).bind(d).execute(&mut *tx).await?;
+                    .bind(&k).bind(&id).bind(&o).bind(&d).execute(&mut *tx).await?;
+
+                // Post each successful capture to a balanced, immutable journal.
+                // The unique source key makes retries safe if a request is replayed.
+                if k == "payment" && d["status"].as_str() == Some("succeeded") {
+                    let currency = d["currency"].as_str().unwrap_or("KES");
+                    let amount = d["amount"].as_i64().ok_or_else(|| sqlx::Error::Protocol("payment amount missing".into()))?;
+                    let clearing_id: uuid::Uuid = sqlx::query_scalar(
+                        "insert into ledger_accounts (org, code, name, account_type, currency) values ($1, 'provider_clearing', 'Provider clearing', 'asset', $2) on conflict (org, code, currency) do update set name = excluded.name returning id"
+                    ).bind(&o).bind(currency).fetch_one(&mut *tx).await?;
+                    let payable_id: uuid::Uuid = sqlx::query_scalar(
+                        "insert into ledger_accounts (org, code, name, account_type, currency) values ($1, 'merchant_payable', 'Merchant payable', 'liability', $2) on conflict (org, code, currency) do update set name = excluded.name returning id"
+                    ).bind(&o).bind(currency).fetch_one(&mut *tx).await?;
+                    let journal_id: Option<uuid::Uuid> = sqlx::query_scalar(
+                        "insert into ledger_transactions (org, source_type, source_id, currency, amount_minor, description) values ($1, 'payment', $2, $3, $4, 'Successful sandbox payment capture') on conflict (org, source_type, source_id) do nothing returning id"
+                    ).bind(&o).bind(&id).bind(currency).bind(amount).fetch_optional(&mut *tx).await?;
+                    if let Some(journal_id) = journal_id {
+                        sqlx::query("insert into ledger_entries (transaction_id, account_id, debit_minor, credit_minor) values ($1, $2, $3, 0), ($1, $4, 0, $3)")
+                            .bind(journal_id).bind(clearing_id).bind(amount).bind(payable_id).execute(&mut *tx).await?;
+                    }
+                }
             }
             tx.commit().await
         }.await;
-        if let Err(e) = res { eprintln!("persist failed: {e}"); }
+        if let Err(e) = res {
+            eprintln!("persist failed: {e}");
+            // Do not lose dirty markers: a later successful request can retry
+            // the write. The current request receives an error, never a false success.
+            self.lock().dirty.extend(dirty);
+            return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database persistence failed; retry the request with the same idempotency key".into()));
+        }
+        Ok(())
     }
 }
 
@@ -331,7 +364,7 @@ async fn load(db: &PgPool) -> Result<Store, sqlx::Error> {
             "invoice" => { let mut i: Invoice = serde_json::from_value(doc).unwrap(); i.org = org; s.invoices.push(i); }
             "event" => { let mut e: Event = serde_json::from_value(doc).unwrap(); e.org = org; s.events.push(e); }
             "health" => { s.health.insert(id, doc["up"].as_bool().unwrap_or(true)); }
-            "idem" => { s.idem.insert(id, text(&doc, "payment")); }
+            "idem" => { s.idem.insert(id, (text(&doc, "payment"), text(&doc, "request_hash"))); }
             _ => {}
         }
     }
@@ -360,7 +393,7 @@ async fn h_org(State(a): State<App>, h: HeaderMap, Json(b): Json<NewOrg>) -> Out
     }
     if b.name.trim().is_empty() { return Err(bad("name is required")); }
     let (id, key, secret) = create_org(&mut a.lock(), &b.name);
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::CREATED, json!({ "org_id": id, "api_key": key, "webhook_secret": secret, "note": "store the API key now; it is not shown again" }))
 }
 
@@ -381,7 +414,7 @@ async fn h_health(State(a): State<App>, h: HeaderMap, Path(id): Path<String>, Js
         s.health.insert(k.clone(), b.up);
         s.touch("health", k);
     }
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::OK, json!({ "id": id, "up": b.up }))
 }
 
@@ -400,7 +433,7 @@ async fn h_inv_new(State(a): State<App>, h: HeaderMap, Json(b): Json<NewInv>) ->
         s.touch("invoice", inv.id.clone());
         inv
     };
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::CREATED, inv)
 }
 async fn h_inv_list(State(a): State<App>, h: HeaderMap) -> Out {
@@ -416,7 +449,7 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
         let idem = h.get("idempotency-key").and_then(|v| v.to_str().ok()).map(String::from);
         pay(&mut s, &org, b, idem)?
     };
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::CREATED, p)
 }
 async fn h_pay_list(State(a): State<App>, h: HeaderMap) -> Out {
@@ -457,9 +490,22 @@ async fn h_recon_run(State(a): State<App>, h: HeaderMap) -> Out {
         let org = auth(&s, &h)?;
         rerun(&mut s, &org)
     };
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::OK, json!({ "reconciled": n }))
 }
+async fn h_ledger(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = {
+        let s = a.lock();
+        auth(&s, &h)?
+    };
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "ledger reporting requires PostgreSQL".into()))?;
+    let journals: Value = sqlx::query_scalar(
+        "select coalesce(jsonb_agg(journal order by created_at desc), '[]'::jsonb) from (select t.created_at, jsonb_build_object('id', t.id, 'source_type', t.source_type, 'source_id', t.source_id, 'currency', t.currency, 'amount_minor', t.amount_minor, 'description', t.description, 'created_at', t.created_at, 'entries', (select coalesce(jsonb_agg(jsonb_build_object('account_code', a.code, 'account_name', a.name, 'debit_minor', e.debit_minor, 'credit_minor', e.credit_minor) order by e.id), '[]'::jsonb) from ledger_entries e join ledger_accounts a on a.id = e.account_id where e.transaction_id = t.id)) as journal from ledger_transactions t where t.org = $1) journals"
+    ).bind(&org).fetch_one(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not read ledger".into()))?;
+    ok(StatusCode::OK, json!({ "currency": "KES", "journals": journals }))
+}
+
 async fn h_events(State(a): State<App>, h: HeaderMap) -> Out {
     let s = a.lock();
     let org = auth(&s, &h)?;
@@ -478,6 +524,7 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation", get(h_recon))
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/events", get(h_events))
+        .route("/v1/ledger", get(h_ledger))
         .with_state(app)
 }
 
@@ -489,7 +536,13 @@ async fn main() {
             sqlx::migrate!().run(&pool).await.expect("run migrations");
             Some(pool)
         }
-        Err(_) => { eprintln!("DATABASE_URL not set: running in memory, data is lost on restart"); None }
+        Err(_) => {
+            if std::env::var_os("RENDER_SERVICE_ID").is_some() {
+                panic!("DATABASE_URL is required on Render; refusing to start with volatile in-memory payment state");
+            }
+            eprintln!("DATABASE_URL not set: running in local development memory mode; data is lost on restart");
+            None
+        }
     };
     let store = match &db { Some(p) => load(p).await.expect("load state"), None => Store::default() };
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
@@ -572,6 +625,25 @@ mod tests {
         let b = pay(&mut s, &o, req(100, None, "+254700000001"), Some("k1".into())).unwrap();
         assert_eq!(a.id, b.id);
         assert_eq!(s.payments.len(), 1);
+    }
+
+    #[test]
+    fn idempotency_key_rejects_changed_payload() {
+        let (mut s, o) = setup();
+        let _ = pay(&mut s, &o, req(100, Some("INV-A"), "+254700000001"), Some("same-key".into())).unwrap();
+        let result = pay(&mut s, &o, req(200, Some("INV-B"), "+254700000001"), Some("same-key".into()));
+        assert!(matches!(result, Err(ApiErr(StatusCode::CONFLICT, _))));
+        assert_eq!(s.payments.len(), 1);
+    }
+
+    #[test]
+    fn idempotency_keys_are_scoped_to_tenant() {
+        let (mut s, o1) = setup();
+        let (o2, _, _) = create_org(&mut s, "Second tenant");
+        let a = pay(&mut s, &o1, req(100, None, "+254700000001"), Some("shared-key".into())).unwrap();
+        let b = pay(&mut s, &o2, req(100, None, "+254700000001"), Some("shared-key".into())).unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(s.payments.len(), 2);
     }
     #[test]
     fn tenants_are_isolated_and_events_verify() {
