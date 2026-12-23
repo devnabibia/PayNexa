@@ -47,6 +47,7 @@ cargo test --all-targets
 - `GET /v1/reconciliation`
 - `POST /v1/reconciliation/run`
 - `GET /v1/events`
+- `GET /v1/ledger` (requires PostgreSQL)
 
 Organization creation requires the operator-only `X-Provisioning-Token` header and a configured `PROVISIONING_TOKEN`; all other `/v1` endpoints require a bearer API key. See [API documentation](docs/API.md) for request examples, sandbox behaviour and security limitations.
 
@@ -56,6 +57,6 @@ See [Architecture](docs/ARCHITECTURE.md) for the target modules, non-negotiable 
 
 ## Important security notice
 
-Organization creation is disabled unless an operator configures `PROVISIONING_TOKEN`; protect this secret and rotate it if exposed. The current persistence layer is a JSONB object store rather than a full relational ledger; event records are not yet delivered as webhooks; provider adapters are simulations. Do not use real customer funds or cardholder data with this version.
+Organization creation is disabled unless an operator configures `PROVISIONING_TOKEN`; protect this secret and rotate it if exposed. The application domain store still uses JSONB records and process-local state; the PostgreSQL double-entry journal records successful sandbox captures, but is not yet a complete settlement ledger. Event records are not yet delivered as webhooks, and provider adapters are simulations. Run one application instance only; multi-instance concurrency and live-money processing are not supported. Do not use real customer funds or cardholder data with this version.
 
 **Developed by Nabibia Systems.**
