@@ -18,7 +18,7 @@ PayNexa is a Rust-based payment orchestration and reconciliation platform for bu
 cargo run
 ```
 
-The API listens on port 8080 by default. Without `DATABASE_URL`, it uses in-memory state and data is lost on restart.
+The API listens on port 8080 by default. Without `DATABASE_URL`, local development uses in-memory state and data is lost on restart. On Render, startup fails closed when `DATABASE_URL` is missing, preventing accidental deployment with volatile payment state.
 
 With PostgreSQL:
 
