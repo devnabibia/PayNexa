@@ -532,7 +532,19 @@ fn router(app: App) -> Router {
 async fn main() {
     let db = match std::env::var("DATABASE_URL") {
         Ok(url) => {
-            let pool = PgPoolOptions::new().max_connections(5).connect(&url).await.expect("connect to DATABASE_URL");
+            let pool = PgPoolOptions::new()
+                .max_connections(5)
+                // PayNexa shares Inventra's Supabase Postgres project but owns
+                // an isolated schema. Never fall back to public or Inventra's erp schema.
+                .after_connect(|conn, _meta| Box::pin(async move {
+                    sqlx::query("SET search_path TO paynexa, extensions")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                }))
+                .connect(&url)
+                .await
+                .expect("connect to PayNexa schema in DATABASE_URL");
             sqlx::migrate!().run(&pool).await.expect("run migrations");
             Some(pool)
         }
