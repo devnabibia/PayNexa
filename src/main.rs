@@ -317,7 +317,27 @@ impl App {
             let mut tx = db.begin().await?;
             for (k, id, o, d) in rows {
                 sqlx::query("insert into records (kind, id, org, doc) values ($1, $2, $3, $4) on conflict (kind, id) do update set doc = excluded.doc")
-                    .bind(k).bind(id).bind(o).bind(d).execute(&mut *tx).await?;
+                    .bind(&k).bind(&id).bind(&o).bind(&d).execute(&mut *tx).await?;
+
+                // Post each successful capture to a balanced, immutable journal.
+                // The unique source key makes retries safe if a request is replayed.
+                if k == "payment" && d["status"].as_str() == Some("succeeded") {
+                    let currency = d["currency"].as_str().unwrap_or("KES");
+                    let amount = d["amount"].as_i64().ok_or_else(|| sqlx::Error::Protocol("payment amount missing".into()))?;
+                    let clearing_id: uuid::Uuid = sqlx::query_scalar(
+                        "insert into ledger_accounts (org, code, name, account_type, currency) values ($1, 'provider_clearing', 'Provider clearing', 'asset', $2) on conflict (org, code, currency) do update set name = excluded.name returning id"
+                    ).bind(&o).bind(currency).fetch_one(&mut *tx).await?;
+                    let payable_id: uuid::Uuid = sqlx::query_scalar(
+                        "insert into ledger_accounts (org, code, name, account_type, currency) values ($1, 'merchant_payable', 'Merchant payable', 'liability', $2) on conflict (org, code, currency) do update set name = excluded.name returning id"
+                    ).bind(&o).bind(currency).fetch_one(&mut *tx).await?;
+                    let journal_id: Option<uuid::Uuid> = sqlx::query_scalar(
+                        "insert into ledger_transactions (org, source_type, source_id, currency, amount_minor, description) values ($1, 'payment', $2, $3, $4, 'Successful sandbox payment capture') on conflict (org, source_type, source_id) do nothing returning id"
+                    ).bind(&o).bind(&id).bind(currency).bind(amount).fetch_optional(&mut *tx).await?;
+                    if let Some(journal_id) = journal_id {
+                        sqlx::query("insert into ledger_entries (transaction_id, account_id, debit_minor, credit_minor) values ($1, $2, $3, 0), ($1, $4, 0, $3)")
+                            .bind(journal_id).bind(clearing_id).bind(amount).bind(payable_id).execute(&mut *tx).await?;
+                    }
+                }
             }
             tx.commit().await
         }.await;
