@@ -394,7 +394,7 @@ async fn h_health(State(a): State<App>, h: HeaderMap, Path(id): Path<String>, Js
         s.health.insert(k.clone(), b.up);
         s.touch("health", k);
     }
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::OK, json!({ "id": id, "up": b.up }))
 }
 
@@ -413,7 +413,7 @@ async fn h_inv_new(State(a): State<App>, h: HeaderMap, Json(b): Json<NewInv>) ->
         s.touch("invoice", inv.id.clone());
         inv
     };
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::CREATED, inv)
 }
 async fn h_inv_list(State(a): State<App>, h: HeaderMap) -> Out {
@@ -429,7 +429,7 @@ async fn h_pay(State(a): State<App>, h: HeaderMap, Json(b): Json<PayReq>) -> Out
         let idem = h.get("idempotency-key").and_then(|v| v.to_str().ok()).map(String::from);
         pay(&mut s, &org, b, idem)?
     };
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::CREATED, p)
 }
 async fn h_pay_list(State(a): State<App>, h: HeaderMap) -> Out {
@@ -470,7 +470,7 @@ async fn h_recon_run(State(a): State<App>, h: HeaderMap) -> Out {
         let org = auth(&s, &h)?;
         rerun(&mut s, &org)
     };
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::OK, json!({ "reconciled": n }))
 }
 async fn h_events(State(a): State<App>, h: HeaderMap) -> Out {
