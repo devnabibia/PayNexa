@@ -47,7 +47,7 @@ struct MPesa;
 struct Airtel;
 struct Card;
 fn tx(prefix: &str) -> String {
-    format!("{prefix}{}", &uuid::Uuid::new_v4().simple().to_string()[..8].to_uppercase())
+    format!("{prefix}{}", uuid::Uuid::new_v4().simple().to_string()[..8].to_uppercase())
 }
 // Sandbox behaviour: M-Pesa declines phones ending 99, Airtel ending 77, cards decline above 1,000,000.
 impl Adapter for MPesa {
