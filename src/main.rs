@@ -303,16 +303,16 @@ impl App {
     fn lock(&self) -> MutexGuard<'_, Store> { self.store.lock().unwrap() }
 
     /// Write every object changed since the last flush in one transaction.
-    async fn flush(&self) {
+    async fn flush(&self) -> Result<(), ApiErr> {
         let mut dirty = std::mem::take(&mut self.lock().dirty);
         dirty.sort();
         dirty.dedup();
-        let Some(db) = &self.db else { return };
+        let Some(db) = &self.db else { return Ok(()) };
         let rows: Vec<(String, String, String, Value)> = {
             let s = self.lock();
             dirty.iter().filter_map(|(k, id)| row(&s, k, id).map(|(o, d)| (k.to_string(), id.clone(), o, d))).collect()
         };
-        if rows.is_empty() { return; }
+        if rows.is_empty() { return Ok(()); }
         let res: Result<(), sqlx::Error> = async {
             let mut tx = db.begin().await?;
             for (k, id, o, d) in rows {
@@ -321,7 +321,14 @@ impl App {
             }
             tx.commit().await
         }.await;
-        if let Err(e) = res { eprintln!("persist failed: {e}"); }
+        if let Err(e) = res {
+            eprintln!("persist failed: {e}");
+            // Do not lose dirty markers: a later successful request can retry
+            // the write. The current request receives an error, never a false success.
+            self.lock().dirty.extend(dirty);
+            return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "database persistence failed; retry the request with the same idempotency key".into()));
+        }
+        Ok(())
     }
 }
 
@@ -366,7 +373,7 @@ async fn h_org(State(a): State<App>, h: HeaderMap, Json(b): Json<NewOrg>) -> Out
     }
     if b.name.trim().is_empty() { return Err(bad("name is required")); }
     let (id, key, secret) = create_org(&mut a.lock(), &b.name);
-    a.flush().await;
+    a.flush().await?;
     ok(StatusCode::CREATED, json!({ "org_id": id, "api_key": key, "webhook_secret": secret, "note": "store the API key now; it is not shown again" }))
 }
 
