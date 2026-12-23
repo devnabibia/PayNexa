@@ -1,0 +1,81 @@
+# PayNexa API
+
+PayNexa is a multi-tenant payment orchestration API. All amounts are integer minor units (for KES, cents); never send floating-point monetary values. API responses and sandbox outcomes are not evidence of a real-world funds transfer.
+
+## Base URL
+
+Use the deployed service URL as the base URL. The local default is `http://localhost:8080`.
+
+## Authentication
+
+Create an organization with `POST /v1/organizations`. The response contains an API key and webhook secret; store both securely because the API key is only returned at creation. For all other `/v1/*` routes, send `Authorization: Bearer <api_key>`.
+
+> Deployment hardening required: organization creation is currently unauthenticated. Do not expose this endpoint publicly without an onboarding control, abuse protection and operator approval. API keys are stored as SHA-256 hashes; webhook secrets are currently persisted in the application record and must be protected by database access controls.
+
+## Endpoints
+
+### `GET /health`
+Returns service liveness: `{ "status": "ok" }`.
+
+### `POST /v1/organizations`
+Request: `{ "name": "Example Business" }`
+
+Creates a tenant and returns `org_id`, `api_key`, and `webhook_secret`.
+
+### `GET /v1/providers`
+Lists the sandbox providers and their configured availability for the authenticated tenant.
+
+### `POST /v1/providers/{id}/health`
+Request: `{ "up": false }`
+
+Sets sandbox availability for `mpesa`, `airtel`, or `card` for the current tenant.
+
+### `POST /v1/invoices`
+Request: `{ "reference": "INV-100", "amount": 125000, "customer": "Example Customer" }`
+
+Creates an invoice. `reference` must be unique within the tenant.
+
+### `GET /v1/invoices`
+Lists invoices belonging to the authenticated tenant.
+
+### `POST /v1/payments`
+Headers: `Authorization`, optional `Idempotency-Key`.
+
+Request:
+
+```json
+{
+  "amount": 125000,
+  "currency": "KES",
+  "reference": "INV-100",
+  "phone": "+254700000001",
+  "routing": { "prefer": ["mpesa", "airtel", "card"], "failover": true }
+}
+```
+
+Creates a sandbox payment, records provider attempts, and reconciles successful payments against a matching invoice reference. The default currency is KES. Provider routing and all payment outcomes are simulated in this version.
+
+### `GET /v1/payments` and `GET /v1/payments/{id}`
+List tenant payments or retrieve one payment owned by the authenticated tenant.
+
+### `GET /v1/reconciliation`
+Returns matched, partial, overpaid and unmatched counts, review items, and provider attempt statistics.
+
+### `POST /v1/reconciliation/run`
+Retries reconciliation for successful unmatched payments whose invoice has since been created.
+
+### `GET /v1/events`
+Lists tenant events with HMAC-SHA256 signatures. This version records events but does not deliver webhooks over HTTP.
+
+## Sandbox behaviour
+
+- M-Pesa sandbox declines phone numbers ending in `99`.
+- Airtel sandbox declines phone numbers ending in `77`.
+- Card sandbox declines amounts above `1,000,000` minor units.
+- Failover attempts the next configured adapter when an earlier adapter is unavailable or declines.
+
+These deterministic outcomes are for development and automated tests only. No real provider credentials, settlement, refunds, chargebacks, or live card processing are implemented.
+
+## Production readiness gaps
+
+Before handling real funds, implement and independently test: authenticated organization provisioning; persistent relational tenant, payment, invoice, idempotency and event tables; transaction-safe idempotency and invoice balance updates; durable webhook delivery with retries and replay protection; real provider integrations and signed callbacks; refund/chargeback flows; rate limiting and abuse controls; structured audit logs and metrics; secrets rotation; backups and restore drills; PCI DSS scope assessment for any card data; and operational/security review. Never store raw card numbers or CVV.
