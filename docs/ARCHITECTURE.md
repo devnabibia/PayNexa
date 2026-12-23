@@ -9,6 +9,9 @@
 - Payment attempts, invoice matching and reconciliation summaries.
 - HMAC-SHA256 signatures on recorded event payloads.
 - Optional PostgreSQL persistence through SQLx migrations.
+- Tenant-scoped idempotency keys bound to the complete request fingerprint; payload mismatch returns `409 Conflict`.
+- A PostgreSQL double-entry journal for successful sandbox captures, with a deferred database constraint that rejects unbalanced postings.
+- Tenant-scoped `GET /v1/ledger` journal reporting.
 
 ## Target product
 
@@ -36,14 +39,14 @@ PayNexa should become a payment operations layer for merchants, platforms, SACCO
 
 ## Current limitations
 
-The current service uses an in-memory domain store with JSONB write-through persistence, not a complete relational ledger. The provider adapters are deterministic simulations. Event records are not yet delivered to customer endpoints. Organization creation is currently public. The service is therefore a development foundation, not a production payment processor.
+The current domain model still loads into a process-local in-memory store and persists JSONB records; the new ledger tables are relational but are not yet the source of truth for all domain entities. A single process is assumed, so multi-instance concurrency is not safe. Provider adapters are deterministic simulations, and recorded events are not delivered to customer endpoints. Provisioning uses one operator token rather than member identity/RBAC. The service is a development foundation, not a production payment processor.
 
 ## Delivery order
 
 1. CI, API contract and security baseline.
-2. Relational schema, transaction-safe persistence and idempotency.
+2. Move all domain entities and idempotency into relational transactions; add concurrency-safe payment intents and provider attempt lifecycle.
 3. Tenant membership, API-key lifecycle and onboarding controls.
 4. Durable webhook outbox and provider callback verification.
-5. Ledger and reconciliation exception workflows.
+5. Extend ledger with reversals, settlement accounts, balance queries and reconciliation exception workflows.
 6. Real provider integrations, sandbox/live isolation and operational console.
 7. Security, load, recovery and compliance testing before any live-money pilot.
