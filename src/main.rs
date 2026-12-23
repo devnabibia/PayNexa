@@ -493,6 +493,19 @@ async fn h_recon_run(State(a): State<App>, h: HeaderMap) -> Out {
     a.flush().await?;
     ok(StatusCode::OK, json!({ "reconciled": n }))
 }
+async fn h_ledger(State(a): State<App>, h: HeaderMap) -> Out {
+    let org = {
+        let s = a.lock();
+        auth(&s, &h)?
+    };
+    let db = a.db.as_ref().ok_or(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "ledger reporting requires PostgreSQL".into()))?;
+    let journals: Value = sqlx::query_scalar(
+        "select coalesce(jsonb_agg(journal order by created_at desc), '[]'::jsonb) from (select t.created_at, jsonb_build_object('id', t.id, 'source_type', t.source_type, 'source_id', t.source_id, 'currency', t.currency, 'amount_minor', t.amount_minor, 'description', t.description, 'created_at', t.created_at, 'entries', (select coalesce(jsonb_agg(jsonb_build_object('account_code', a.code, 'account_name', a.name, 'debit_minor', e.debit_minor, 'credit_minor', e.credit_minor) order by e.id), '[]'::jsonb) from ledger_entries e join ledger_accounts a on a.id = e.account_id where e.transaction_id = t.id)) as journal from ledger_transactions t where t.org = $1) journals"
+    ).bind(&org).fetch_one(db).await
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "could not read ledger".into()))?;
+    ok(StatusCode::OK, json!({ "currency": "KES", "journals": journals }))
+}
+
 async fn h_events(State(a): State<App>, h: HeaderMap) -> Out {
     let s = a.lock();
     let org = auth(&s, &h)?;
@@ -511,6 +524,7 @@ fn router(app: App) -> Router {
         .route("/v1/reconciliation", get(h_recon))
         .route("/v1/reconciliation/run", post(h_recon_run))
         .route("/v1/events", get(h_events))
+        .route("/v1/ledger", get(h_ledger))
         .with_state(app)
 }
 
