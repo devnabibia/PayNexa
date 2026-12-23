@@ -67,6 +67,9 @@ Retries reconciliation for successful unmatched payments whose invoice has since
 ### `GET /v1/events`
 Lists tenant events with HMAC-SHA256 signatures. This version records events but does not deliver webhooks over HTTP.
 
+### `GET /v1/ledger`
+Returns the authenticated tenant’s immutable double-entry journals from PostgreSQL. Each successful sandbox payment capture posts a debit to provider clearing and a matching credit to merchant payable. The endpoint returns `503` when PostgreSQL is not configured. These entries represent sandbox accounting records, not confirmation of external settlement.
+
 ## Sandbox behaviour
 
 - M-Pesa sandbox declines phone numbers ending in `99`.
