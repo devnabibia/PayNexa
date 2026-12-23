@@ -347,7 +347,17 @@ fn auth(s: &Store, h: &HeaderMap) -> Result<String, ApiErr> {
 
 #[derive(Deserialize)]
 struct NewOrg { name: String }
-async fn h_org(State(a): State<App>, Json(b): Json<NewOrg>) -> Out {
+async fn h_org(State(a): State<App>, h: HeaderMap, Json(b): Json<NewOrg>) -> Out {
+    // Fail closed: public tenant provisioning is disabled unless an operator
+    // explicitly configures a provisioning token in the deployment environment.
+    let expected = std::env::var("PROVISIONING_TOKEN")
+        .map_err(|_| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "organization provisioning is disabled".into()))?;
+    let provided = h.get("x-provisioning-token")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ApiErr(StatusCode::UNAUTHORIZED, "missing provisioning token".into()))?;
+    if provided.as_bytes() != expected.as_bytes() {
+        return Err(ApiErr(StatusCode::UNAUTHORIZED, "invalid provisioning token".into()));
+    }
     if b.name.trim().is_empty() { return Err(bad("name is required")); }
     let (id, key, secret) = create_org(&mut a.lock(), &b.name);
     a.flush().await;
