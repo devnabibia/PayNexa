@@ -11,3 +11,5 @@ services:
         fromDatabase:
           name: nabibia-db
           property: connectionString
+      - key: PROVISIONING_TOKEN
+        sync: false
