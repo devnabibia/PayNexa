@@ -536,7 +536,13 @@ async fn main() {
             sqlx::migrate!().run(&pool).await.expect("run migrations");
             Some(pool)
         }
-        Err(_) => { eprintln!("DATABASE_URL not set: running in memory, data is lost on restart"); None }
+        Err(_) => {
+            if std::env::var_os("RENDER_SERVICE_ID").is_some() {
+                panic!("DATABASE_URL is required on Render; refusing to start with volatile in-memory payment state");
+            }
+            eprintln!("DATABASE_URL not set: running in local development memory mode; data is lost on restart");
+            None
+        }
     };
     let store = match &db { Some(p) => load(p).await.expect("load state"), None => Store::default() };
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
