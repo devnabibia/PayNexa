@@ -10,7 +10,7 @@ Please do not publish exploit details or sensitive customer information in a pub
 
 ## Current security limitations
 
-- Organization creation is unauthenticated and needs abuse protection and controlled provisioning.
+- Organization creation now requires an operator-configured `PROVISIONING_TOKEN`; a complete onboarding workflow, rate limiting and role-based access control are still outstanding.
 - There is no user login, role-based access control, API-key rotation or scoped key management yet.
 - Provider adapters are simulations; live credentials and signed provider callbacks are not implemented.
 - Events are stored but webhook delivery, retries and replay protection are not implemented.
