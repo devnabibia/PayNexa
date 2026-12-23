@@ -51,6 +51,10 @@ cargo test --all-targets
 
 Organization creation requires the operator-only `X-Provisioning-Token` header and a configured `PROVISIONING_TOKEN`; all other `/v1` endpoints require a bearer API key. See [API documentation](docs/API.md) for request examples, sandbox behaviour and security limitations.
 
+## Render deployment
+
+The Render blueprint creates only the API service in Singapore. It deliberately does not provision a database. Before the first deploy, attach a dedicated PostgreSQL database and set `DATABASE_URL` plus a strong `PROVISIONING_TOKEN` in the service environment. Do not point PayNexa at another product's database. Render startup fails if its database connection string is missing.
+
 ## Architecture and roadmap
 
 See [Architecture](docs/ARCHITECTURE.md) for the target modules, non-negotiable financial invariants and delivery order.
