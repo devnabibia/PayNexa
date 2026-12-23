@@ -8,9 +8,9 @@ Use the deployed service URL as the base URL. The local default is `http://local
 
 ## Authentication
 
-Create an organization with `POST /v1/organizations`. The response contains an API key and webhook secret; store both securely because the API key is only returned at creation. For all other `/v1/*` routes, send `Authorization: Bearer <api_key>`.
+Create an organization with `POST /v1/organizations` and the operator-only `X-Provisioning-Token: <PROVISIONING_TOKEN>` header. The server must have `PROVISIONING_TOKEN` configured; otherwise organization creation returns `503` and remains disabled. The response contains an API key and webhook secret; store both securely because the API key is only returned at creation. For all other `/v1/*` routes, send `Authorization: Bearer <api_key>`.
 
-> Deployment hardening required: organization creation is currently unauthenticated. Do not expose this endpoint publicly without an onboarding control, abuse protection and operator approval. API keys are stored as SHA-256 hashes; webhook secrets are currently persisted in the application record and must be protected by database access controls.
+API keys are stored as SHA-256 hashes; webhook secrets are currently persisted in the application record and must be protected by database access controls. The provisioning token is a single operator secret, not a user identity or a substitute for a full onboarding and role-based access-control system.
 
 ## Endpoints
 
